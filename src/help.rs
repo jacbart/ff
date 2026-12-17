@@ -16,6 +16,7 @@ pub fn print_usage() {
         "      --height <N>               Max TUI height in lines (default: 50% of terminal)"
     );
     eprintln!("      --height-percentage <N>    Max TUI height as % of terminal");
+    eprintln!("      --fullscreen               Start fullscreen (Ctrl+F toggles)");
     eprintln!(
         "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} for filters)"
     );

@@ -197,10 +197,22 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
 ## 4. Terminal and I/O model
 
 - Raw mode is enabled on the process terminal; rendering goes to `stderr`.
-- Fullscreen mode uses the alternate screen; inline mode (`--height`,
-  `--height-percentage`) draws under the cursor and clears those rows on exit.
-- When `stdout`/`stderr` are redirected, cursor and size queries fall back to
-  `layout::get_cursor_position_from_stderr` and `stty size -F /dev/stderr`.
+- Two render modes. Fullscreen uses the alternate screen; inline draws under the
+  cursor and clears those rows on exit. The CLI starts inline (`--fullscreen`
+  opts out), the library defaults to fullscreen via `TuiConfig::default()`, and
+  `Ctrl+F` switches at runtime — `config.fullscreen` is live state inside
+  `run_event_loop`, not a copy taken at startup. `--height` and
+  `--height-percentage` do not select the mode; they cap the inline box, which
+  otherwise shrinks to fit its items under a 50% ceiling.
+- Switching back from fullscreen wipes the inline rows the alternate screen
+  restored, then re-anchors with a fresh `size()` (`anchor_inline`) in case the
+  terminal was resized meanwhile. Teardown is two independent questions: leave
+  the alternate screen if it is up, and clean the inline rows if any were ever
+  anchored — a session can need both.
+- `position()` is only queried when stdout is the terminal
+  (`layout::stdout_is_terminal`); otherwise the box is reserved at the bottom of
+  the screen. Size falls back to `stty size -F /dev/stderr`
+  (`layout::get_terminal_size_from_stderr`).
 - In stdin-pipeline mode, fd 0 is replaced with `/dev/tty` via `libc::dup2`
   so `crossterm` can read keys after the pipe is consumed. This is the only
   `unsafe` block in the codebase.

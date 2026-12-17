@@ -57,6 +57,9 @@ pub async fn handle_async_key_event(
             } else if c == 'p' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 preview_state.toggle_visible();
                 Action::Continue
+            } else if c == 'f' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
+                // The mode lives in the render loop, which owns the terminal.
+                Action::ToggleFullscreen
             } else if c == 'u' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 if preview_state.visible {
                     preview_state.scroll_up(available_height_for_preview(preview_state) / 2);
@@ -150,4 +153,46 @@ pub async fn handle_async_key_event(
 fn available_height_for_preview(preview_state: &PreviewState) -> usize {
     // Approximate: we don't have config here, use a reasonable default
     preview_state.lines.len().min(20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn plain(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn ctrl_f_asks_the_render_loop_to_switch_modes() {
+        let mut finder = FuzzyFinder::new(false);
+        let mut preview = PreviewState::new();
+        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview).await;
+        assert_eq!(action, Action::ToggleFullscreen);
+        // The key is a view concern only: it must not touch the query.
+        assert_eq!(finder.get_query(), "");
+    }
+
+    #[tokio::test]
+    async fn a_bare_f_still_types() {
+        let mut finder = FuzzyFinder::new(false);
+        let mut preview = PreviewState::new();
+        let action = handle_async_key_event(&plain('f'), &mut finder, &mut preview).await;
+        assert_eq!(action, Action::Continue);
+        assert_eq!(finder.get_query(), "f");
+    }
+
+    #[tokio::test]
+    async fn ctrl_f_is_not_swallowed_by_a_focused_preview() {
+        let mut finder = FuzzyFinder::new(false);
+        let mut preview = PreviewState::new();
+        preview.visible = true;
+        preview.focused = true;
+        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview).await;
+        assert_eq!(action, Action::ToggleFullscreen);
+    }
 }

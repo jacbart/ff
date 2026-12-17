@@ -77,7 +77,11 @@ pub enum TuiCommand {
 /// Configuration for TUI display mode and height
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
-    /// Whether to use fullscreen mode
+    /// Whether to use fullscreen mode.
+    ///
+    /// Defaults to `true` here, unlike the CLI, which starts inline unless
+    /// given `--fullscreen`. Either way `Ctrl+F` switches at runtime, so this
+    /// is a starting mode rather than a fixed one.
     pub fullscreen: bool,
     /// Fixed height in lines (non-fullscreen mode)
     pub height: Option<u16>,
@@ -283,7 +287,7 @@ impl ItemFeed {
 async fn run_event_loop(
     mut feed: ItemFeed,
     multi_select: bool,
-    config: TuiConfig,
+    mut config: TuiConfig,
 ) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
     let mut fuzzy_finder = FuzzyFinder::new(multi_select);
     let mut stdout = io::stderr();
@@ -300,10 +304,12 @@ async fn run_event_loop(
     // answer when stdout is the terminal (see `layout::stdout_is_terminal`);
     // otherwise — and if the terminal simply never answers — reserve the box at
     // the bottom of the screen rather than asking.
-    let fullscreen = config.fullscreen;
+    //
+    // `config.fullscreen` is live state from here on: Ctrl+F flips it, so every
+    // branch below has to read the field rather than a copy taken at startup.
     let mut original_cursor = (0, 0);
     let mut reserve_rows = false;
-    if !fullscreen {
+    if !config.fullscreen {
         if layout::stdout_is_terminal() {
             match position() {
                 Ok(pos) => original_cursor = pos,
@@ -318,34 +324,28 @@ async fn run_event_loop(
         Ok(s) => s,
         Err(_) => layout::get_terminal_size_from_stderr().unwrap_or((80, 24)),
     };
-    // The box is anchored once, at its maximum size, so that shrinking to fit
-    // the items later never has to move or re-reserve rows.
-    let anchor_height = config.max_height(term_height);
+    // The box is anchored at its maximum size, so that shrinking to fit the
+    // items later never has to move or re-reserve rows. Leaving fullscreen is
+    // the only other thing that re-anchors it.
+    let mut anchor_height = config.max_height(term_height);
+    // Whether rows on the main screen belong to us. Stays true across a switch
+    // to the alternate screen, because those rows still have to be cleaned up.
+    let mut inline_anchored = !config.fullscreen;
 
-    if fullscreen {
+    if config.fullscreen {
         execute!(
             &mut stdout,
             crossterm::terminal::EnterAlternateScreen,
             Clear(ClearType::All)
         )?;
     } else {
-        // Scroll to make room: either the cursor row is known and there is not
-        // enough space below it, or it is unknown and we reserve the whole box.
-        let needed = if reserve_rows {
-            anchor_height
-        } else {
-            (original_cursor.1 + anchor_height).saturating_sub(term_height)
-        };
-        if needed > 0 {
-            for _ in 0..needed {
-                writeln!(stdout)?;
-            }
-            stdout.flush()?;
-            // After scrolling, we should draw at the bottom of the terminal
-            original_cursor = (0, term_height.saturating_sub(anchor_height));
-        }
-        // Always move to column 0 at the current line
-        execute!(&mut stdout, MoveTo(0, original_cursor.1))?;
+        original_cursor = anchor_inline(
+            &mut stdout,
+            anchor_height,
+            term_height,
+            reserve_rows,
+            original_cursor,
+        )?;
     }
 
     let mut selected_items = Vec::new();
@@ -486,7 +486,7 @@ async fn run_event_loop(
         // The box shrinks when the stream ends with fewer items than the
         // reserved maximum. It is anchored at the top, so the rows it used to
         // occupy below the new bottom edge have to be wiped by hand.
-        if !fullscreen && tui_height < last_tui_height {
+        if !config.fullscreen && tui_height < last_tui_height {
             for row in tui_height..last_tui_height {
                 execute!(
                     &mut stdout,
@@ -655,14 +655,14 @@ async fn run_event_loop(
                 let instructions_row = tui_height.saturating_sub(1);
                 let instructions = if preview_active {
                     if multi_select {
-                        "Tab/Space: Toggle | Enter: Confirm | Ctrl+P: Preview | →/←: Focus | Esc: Exit"
+                        "Tab/Space: Toggle | Enter: Confirm | Ctrl+P: Preview | →/←: Focus | Ctrl+F: Full | Esc: Exit"
                     } else {
-                        "↑/↓: Navigate | Enter: Select | Ctrl+P: Preview | →/←: Focus | Esc: Exit"
+                        "↑/↓: Navigate | Enter: Select | Ctrl+P: Preview | →/←: Focus | Ctrl+F: Full | Esc: Exit"
                     }
                 } else if multi_select {
-                    "Tab/Space: Toggle | Enter: Confirm | Esc/Ctrl+C/Ctrl+Q: Exit"
+                    "Tab/Space: Toggle | Enter: Confirm | Ctrl+F: Full | Esc/Ctrl+C/Ctrl+Q: Exit"
                 } else {
-                    "↑/↓: Navigate | Enter: Select | Esc/Ctrl+C/Ctrl+Q: Exit"
+                    "↑/↓: Navigate | Enter: Select | Ctrl+F: Full | Esc/Ctrl+C/Ctrl+Q: Exit"
                 };
                 screen_buffer.put_str(
                     0,
@@ -676,7 +676,7 @@ async fn run_event_loop(
             }
 
             // Render buffer to terminal in a single write
-            let rendered = if fullscreen {
+            let rendered = if config.fullscreen {
                 screen_buffer.render_fullscreen()
             } else {
                 screen_buffer.render(original_cursor.1)
@@ -720,6 +720,56 @@ async fn run_event_loop(
                     }
                     continue;
                 }
+                Action::ToggleFullscreen => {
+                    config.fullscreen = !config.fullscreen;
+                    if config.fullscreen {
+                        // The alternate screen saves the main screen, inline box
+                        // and all, and restores it when we leave.
+                        execute!(
+                            &mut stdout,
+                            crossterm::terminal::EnterAlternateScreen,
+                            Clear(ClearType::All),
+                            Hide
+                        )?;
+                    } else {
+                        execute!(&mut stdout, crossterm::terminal::LeaveAlternateScreen)?;
+                        if inline_anchored {
+                            // What comes back is the box as it was before the
+                            // switch. Wipe it before re-anchoring, or a shorter
+                            // box leaves the old one's tail on screen.
+                            clear_inline_rows(&mut stdout, original_cursor.1, anchor_height)?;
+                        } else if layout::stdout_is_terminal() {
+                            // A session that started fullscreen never asked
+                            // where the cursor was. Ask now — the restored main
+                            // screen has it back where the shell left it —
+                            // rather than anchoring at row 0 and painting over
+                            // the scrollback.
+                            match position() {
+                                Ok(pos) => original_cursor = pos,
+                                Err(_) => reserve_rows = true,
+                            }
+                        } else {
+                            reserve_rows = true;
+                        }
+                        // The terminal may have been resized while we were away;
+                        // nothing else refreshes the anchor.
+                        let term_height = size()?.1;
+                        anchor_height = config.max_height(term_height);
+                        original_cursor = anchor_inline(
+                            &mut stdout,
+                            anchor_height,
+                            term_height,
+                            reserve_rows,
+                            original_cursor,
+                        )?;
+                        inline_anchored = true;
+                    }
+                    // Nothing of ours sits below the new anchor, so the
+                    // shrink-clear path has nothing to do on the next frame.
+                    last_tui_height = 0;
+                    needs_redraw = true;
+                    continue;
+                }
                 Action::Exit => break,
                 Action::Select(items) => {
                     selected_items = items;
@@ -743,35 +793,74 @@ async fn run_event_loop(
         }
     }
 
-    // Restore terminal state
-    if fullscreen {
+    // Restore terminal state. These are two independent questions once Ctrl+F
+    // exists: whether the alternate screen is up, and whether we left rows
+    // behind on the main screen. A session that starts inline, toggles to
+    // fullscreen and exits there has to answer yes to both.
+    if config.fullscreen {
         execute!(&mut stdout, crossterm::terminal::LeaveAlternateScreen)?;
-        execute!(&mut stdout, Show)?;
-    } else {
-        for i in 0..config.calculate_height(size()?.1) {
-            execute!(
-                &mut stdout,
-                MoveTo(0, original_cursor.1 + i),
-                Clear(ClearType::CurrentLine)
-            )?;
-        }
-        execute!(
-            &mut stdout,
-            MoveTo(original_cursor.0, original_cursor.1),
-            Show
-        )?;
-        stdout.flush()?;
     }
+    if inline_anchored {
+        // calculate_height here is the maximum, so this over-clears rather than
+        // leaving a tail behind.
+        clear_inline_rows(
+            &mut stdout,
+            original_cursor.1,
+            config.calculate_height(size()?.1).max(anchor_height),
+        )?;
+        execute!(&mut stdout, MoveTo(original_cursor.0, original_cursor.1))?;
+    }
+    execute!(&mut stdout, Show)?;
+    stdout.flush()?;
 
     disable_raw_mode()?;
 
-    // In inline mode, move to the original cursor position so output is not
-    // printed over the TUI area.
-    if !selected_items.is_empty() && !fullscreen {
+    // Move back to the anchor so the caller's output is not printed over the
+    // rows the box occupied.
+    if !selected_items.is_empty() && inline_anchored {
         execute!(&mut stdout, MoveTo(0, original_cursor.1))?;
     }
 
     Ok(selected_items)
+}
+
+/// Open `height` rows for the inline box and return the row it is anchored at.
+///
+/// Scrolls when the cursor row is known and there is not enough space below it,
+/// or when it is unknown (`reserve_rows`) and the whole box has to be reserved
+/// at the bottom of the screen.
+fn anchor_inline<W: Write>(
+    out: &mut W,
+    height: u16,
+    term_height: u16,
+    reserve_rows: bool,
+    cursor: (u16, u16),
+) -> io::Result<(u16, u16)> {
+    let needed = if reserve_rows {
+        height
+    } else {
+        (cursor.1 + height).saturating_sub(term_height)
+    };
+    let mut anchored = cursor;
+    if needed > 0 {
+        for _ in 0..needed {
+            writeln!(out)?;
+        }
+        out.flush()?;
+        // After scrolling, the box sits at the bottom of the terminal.
+        anchored = (0, term_height.saturating_sub(height));
+    }
+    // Always move to column 0 of the anchor row.
+    execute!(out, MoveTo(0, anchored.1))?;
+    Ok(anchored)
+}
+
+/// Wipe `height` rows starting at `row`.
+fn clear_inline_rows<W: Write>(out: &mut W, row: u16, height: u16) -> io::Result<()> {
+    for i in 0..height {
+        execute!(out, MoveTo(0, row + i), Clear(ClearType::CurrentLine))?;
+    }
+    Ok(())
 }
 
 /// Trigger preview update if needed
@@ -1330,6 +1419,24 @@ mod tests {
     fn fullscreen_ignores_the_item_count() {
         let config = TuiConfig::fullscreen();
         assert_eq!(config.calculate_height_for(25, Some(1)), 25);
+    }
+
+    #[test]
+    fn flipping_fullscreen_switches_between_fitting_and_filling() {
+        // What Ctrl+F does to the layout: the render loop flips this one field
+        // and every height decision follows from it.
+        let mut config = TuiConfig::with_height(10);
+        config.show_help_text = false;
+        // Inline: three items and one row of chrome, well under the ceiling.
+        assert_eq!(config.calculate_height_for(25, Some(3)), 4);
+
+        config.fullscreen = true;
+        assert_eq!(config.calculate_height_for(25, Some(3)), 25);
+        // The ceiling that bounded the inline box does not bound this one.
+        assert_eq!(config.max_height(25), 25);
+
+        config.fullscreen = false;
+        assert_eq!(config.calculate_height_for(25, Some(3)), 4);
     }
 
     #[test]

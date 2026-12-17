@@ -34,9 +34,10 @@ const DEFAULT_HEIGHT_PERCENTAGE: f32 = 50.0;
 /// Build the TUI configuration from parsed options.
 fn build_tui_config(options: &RunOptions) -> TuiConfig {
     TuiConfig {
-        // Never fullscreen: the box shrinks to fit the items once they have all
-        // arrived, within whichever ceiling applies.
-        fullscreen: false,
+        // Inline unless asked otherwise: the box shrinks to fit the items once
+        // they have all arrived, within whichever ceiling applies. Ctrl+F
+        // switches either way at runtime.
+        fullscreen: options.fullscreen,
         height: options.height,
         height_percentage: match (options.height, options.height_percentage) {
             (None, None) => Some(DEFAULT_HEIGHT_PERCENTAGE),
@@ -260,6 +261,23 @@ mod tests {
         assert_eq!(config.calculate_height_for(24, Some(3)), 4);
         // 900 items: clamped to half the terminal.
         assert_eq!(config.calculate_height_for(24, Some(900)), 12);
+    }
+
+    #[test]
+    fn the_fullscreen_flag_reaches_the_tui_config() {
+        let config = build_tui_config(&options());
+        assert!(!config.fullscreen);
+
+        let full = RunOptions {
+            fullscreen: true,
+            ..options()
+        };
+        let config = build_tui_config(&full);
+        assert!(config.fullscreen);
+        // The default ceiling is still filled in, and is simply ignored while
+        // fullscreen -- so Ctrl+F back to inline has a ceiling to land on.
+        assert_eq!(config.height_percentage, Some(DEFAULT_HEIGHT_PERCENTAGE));
+        assert_eq!(config.calculate_height_for(24, Some(3)), 24);
     }
 
     #[test]

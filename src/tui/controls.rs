@@ -10,6 +10,8 @@ pub enum Action {
     Exit,
     /// Select items and exit
     Select(Vec<(usize, String)>),
+    /// Switch between inline and fullscreen rendering
+    ToggleFullscreen,
 }
 
 /// Handle key events and return appropriate actions

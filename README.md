@@ -37,6 +37,7 @@ ff [OPTIONS] [INPUT]
 | `-f`, `--filter <QUERY>` | Print matches and exit, no TUI (exit 1 when nothing matches) |
 | `--height <N>` | Max TUI height in lines (default: 50% of terminal) |
 | `--height-percentage <N>` | Max TUI height as % of terminal |
+| `--fullscreen` | Start in fullscreen (`Ctrl+F` toggles at runtime) |
 | `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode) |
 | `--preview-auto` | Auto-show preview on cursor move |
 | `--help-text` | Show the keyboard help inside the TUI |
@@ -66,7 +67,7 @@ ff apple banana cherry
 ls | ff
 cat items.txt | ff -m
 
-# Non-fullscreen mode
+# Cap the box height (it already fits the items by default)
 ff items.txt --height 10
 ff items.txt --height-percentage 50
 
@@ -122,12 +123,19 @@ ff accepts input from multiple sources:
 | Left Arrow | Focus list |
 | Ctrl+U | Scroll preview half-page up |
 | Ctrl+D | Scroll preview half-page down |
+| Ctrl+F | Toggle fullscreen |
 | Esc | Clear query, then exit |
 | Ctrl+C, Ctrl+Q | Exit without selection |
 
 ## Library Usage
 
 ff can also be used as a Rust library for embedding fuzzy selection in your own tools.
+
+Note the default differs from the CLI's: `TuiConfig::default()` is **fullscreen**,
+so `run_tui`, `FuzzyFinderSession::new` and `FuzzyFinderWithIndicators::new` take
+the whole terminal. The CLI starts inline unless given `--fullscreen`. Either way
+`Ctrl+F` switches at runtime; to start inline from the library, build a config as
+in [Configuration](#configuration) below.
 
 ### Basic Session
 

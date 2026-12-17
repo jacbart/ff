@@ -42,6 +42,8 @@ pub struct RunOptions {
     pub preview_rules: Vec<PreviewRule>,
     /// Auto-show preview on cursor move
     pub preview_auto: bool,
+    /// Start in fullscreen; Ctrl+F toggles it at runtime either way
+    pub fullscreen: bool,
 }
 
 /// Actions that can be performed by the CLI application.
@@ -113,7 +115,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
             match name {
                 "version" | "help" | "multi-select" | "line-number" | "help-text"
-                | "preview-auto" => {
+                | "preview-auto" | "fullscreen" => {
                     // Boolean flags take no value. --help and --version are acted
                     // on by plan_cli_action before parsing even starts.
                     if let Some(value) = inline {
@@ -124,6 +126,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         "line-number" => parsed.options.line_number = true,
                         "help-text" => parsed.options.show_help_text = true,
                         "preview-auto" => parsed.options.preview_auto = true,
+                        "fullscreen" => parsed.options.fullscreen = true,
                         _ => {}
                     }
                 }
@@ -365,6 +368,24 @@ mod tests {
     fn help_wins_over_other_flags_and_invalid_input() {
         let args = to_args(&["ff", "--height", "abc", "--help"]);
         assert_eq!(plan_cli_action(&args), CliAction::ShowHelp);
+    }
+
+    #[test]
+    fn parses_the_fullscreen_flag() {
+        assert!(!parse(&["ff", "file.txt"]).options.fullscreen);
+        assert!(
+            parse(&["ff", "--fullscreen", "file.txt"])
+                .options
+                .fullscreen
+        );
+        // Composes with the rest, and does not disturb the height ceiling.
+        let parsed = parse(&["ff", "-m", "--fullscreen", "--height", "10", "file.txt"]);
+        assert!(parsed.options.fullscreen);
+        assert!(parsed.options.multi_select);
+        assert_eq!(parsed.options.height, Some(10));
+        // It takes no value.
+        let err = parse_args(&to_args(&["ff", "--fullscreen=yes"])).unwrap_err();
+        assert!(err.contains("does not take a value"), "got: {err}");
     }
 
     #[test]

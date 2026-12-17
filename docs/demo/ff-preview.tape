@@ -1,6 +1,6 @@
 # Preview rules: bat handles .rs, `auto` picks something sensible for anything
-# else. The pane starts hidden -- Ctrl+P reveals it, Right focuses it, Ctrl+D
-# scrolls it.
+# else. The pane starts hidden -- Ctrl+P reveals it, Ctrl+F gives it the whole
+# terminal, Right focuses it, Ctrl+D scrolls it.
 Output docs/demo/ff-preview.gif
 Require ff
 Require bat
@@ -23,14 +23,22 @@ Sleep 1.2s
 Down
 Sleep 1.2s
 
+# Ctrl+F hands the pane the whole terminal.
+Ctrl+F
+Sleep 1.5s
+
 # Focus the pane and scroll it half a page at a time.
 Right
 Sleep 700ms
 Ctrl+D
-Sleep 900ms
+Sleep 1s
 Ctrl+D
-Sleep 900ms
+Sleep 1s
 Left
 Sleep 600ms
+
+# ...and gives the scrollback back.
+Ctrl+F
+Sleep 1.3s
 Enter
 Sleep 1.8s
