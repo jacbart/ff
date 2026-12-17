@@ -12,8 +12,8 @@ pub fn print_usage() {
     eprintln!("  -m, --multi-select             Enable multi-select mode");
     eprintln!("  -n, --line-number              Output line numbers (file input: 'file:line')");
     eprintln!("  -f, --filter <QUERY>           Print matches and exit, without the TUI");
-    eprintln!("      --height <N>               Set TUI height in lines (non-fullscreen)");
-    eprintln!("      --height-percentage <N>    Set TUI height as % of terminal (non-fullscreen)");
+    eprintln!("      --height <N>               Max TUI height in lines (default: 50% of terminal)");
+    eprintln!("      --height-percentage <N>    Max TUI height as % of terminal");
     eprintln!(
         "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} for filters)"
     );

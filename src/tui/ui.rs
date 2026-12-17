@@ -164,8 +164,11 @@ impl TuiConfig {
         }
     }
 
-    /// Calculate the actual height based on terminal size
-    pub fn calculate_height(&self, terminal_height: u16) -> u16 {
+    /// The largest box this configuration may ever occupy.
+    ///
+    /// `height` and `height_percentage` are a *ceiling*, not a fixed size: the
+    /// box shrinks to fit the items once their number is known.
+    pub fn max_height(&self, terminal_height: u16) -> u16 {
         if self.fullscreen {
             terminal_height
         } else if let Some(height) = self.height {
@@ -176,6 +179,41 @@ impl TuiConfig {
         } else {
             terminal_height
         }
+    }
+
+    /// Rows spent on chrome rather than items: the prompt, plus the help line.
+    fn chrome_rows(&self) -> u16 {
+        if self.show_help_text { 2 } else { 1 }
+    }
+
+    /// Height for a known number of items.
+    ///
+    /// While items are still streaming in, `item_count` is `None` and the full
+    /// [`max_height`](Self::max_height) is reserved, so the box never has to
+    /// grow — and therefore never has to re-reserve rows — mid-stream. Once the
+    /// stream ends, the box shrinks to whatever the items actually need.
+    ///
+    /// The count is the *total* number of items, not the number currently
+    /// matching the query: the box stays put while you type instead of
+    /// reflowing on every keystroke.
+    pub fn calculate_height_for(&self, terminal_height: u16, item_count: Option<usize>) -> u16 {
+        let max = self.max_height(terminal_height);
+        match item_count {
+            None => max,
+            Some(count) if !self.fullscreen => {
+                let items = u16::try_from(count).unwrap_or(u16::MAX);
+                items.saturating_add(self.chrome_rows()).min(max).max(1)
+            }
+            Some(_) => max,
+        }
+    }
+
+    /// Calculate the actual height based on terminal size.
+    ///
+    /// Equivalent to [`calculate_height_for`](Self::calculate_height_for) with
+    /// an unknown item count, i.e. the maximum.
+    pub fn calculate_height(&self, terminal_height: u16) -> u16 {
+        self.calculate_height_for(terminal_height, None)
     }
 }
 
@@ -258,17 +296,21 @@ async fn run_event_loop(
     enable_raw_mode()?;
     execute!(stdout, Hide)?;
 
-    // Inline mode has to know which row it starts on. If the terminal never
-    // answers the cursor query, fall back to fullscreen rather than failing.
-    let mut fullscreen = config.fullscreen;
+    // Inline mode has to know which row it starts on. `position()` can only
+    // answer when stdout is the terminal (see `layout::stdout_is_terminal`);
+    // otherwise — and if the terminal simply never answers — reserve the box at
+    // the bottom of the screen rather than asking.
+    let fullscreen = config.fullscreen;
     let mut original_cursor = (0, 0);
+    let mut reserve_rows = false;
     if !fullscreen {
-        match position() {
-            Ok(pos) => original_cursor = pos,
-            Err(_) => match layout::get_cursor_position_from_stderr() {
+        if layout::stdout_is_terminal() {
+            match position() {
                 Ok(pos) => original_cursor = pos,
-                Err(_) => fullscreen = true,
-            },
+                Err(_) => reserve_rows = true,
+            }
+        } else {
+            reserve_rows = true;
         }
     }
 
@@ -276,7 +318,9 @@ async fn run_event_loop(
         Ok(s) => s,
         Err(_) => layout::get_terminal_size_from_stderr().unwrap_or((80, 24)),
     };
-    let tui_height = config.calculate_height(term_height);
+    // The box is anchored once, at its maximum size, so that shrinking to fit
+    // the items later never has to move or re-reserve rows.
+    let anchor_height = config.max_height(term_height);
 
     if fullscreen {
         execute!(
@@ -285,15 +329,20 @@ async fn run_event_loop(
             Clear(ClearType::All)
         )?;
     } else {
-        // If not enough space below, scroll the terminal down
-        if original_cursor.1 + tui_height > term_height {
-            let needed = (original_cursor.1 + tui_height).saturating_sub(term_height);
+        // Scroll to make room: either the cursor row is known and there is not
+        // enough space below it, or it is unknown and we reserve the whole box.
+        let needed = if reserve_rows {
+            anchor_height
+        } else {
+            (original_cursor.1 + anchor_height).saturating_sub(term_height)
+        };
+        if needed > 0 {
             for _ in 0..needed {
                 writeln!(stdout)?;
             }
             stdout.flush()?;
             // After scrolling, we should draw at the bottom of the terminal
-            original_cursor = (0, term_height.saturating_sub(tui_height));
+            original_cursor = (0, term_height.saturating_sub(anchor_height));
         }
         // Always move to column 0 at the current line
         execute!(&mut stdout, MoveTo(0, original_cursor.1))?;
@@ -320,7 +369,8 @@ async fn run_event_loop(
 
     // Create screen buffer for double-buffered rendering
     let (term_width, _) = size()?;
-    let mut screen_buffer = ScreenBuffer::new(term_width, tui_height);
+    let mut screen_buffer = ScreenBuffer::new(term_width, anchor_height);
+    let mut last_tui_height = anchor_height;
 
     loop {
         // Drain incoming items and commands
@@ -386,7 +436,10 @@ async fn run_event_loop(
         }
 
         let (_term_width, term_height) = size()?;
-        let tui_height = config.calculate_height(term_height);
+        // Fit the box to the items, but only once they have all arrived; until
+        // then the reserved maximum stands.
+        let item_count = receiver_exhausted.then(|| fuzzy_finder.get_total_items());
+        let tui_height = config.calculate_height_for(term_height, item_count);
 
         // Determine layout
         let preview_active =
@@ -429,6 +482,21 @@ async fn run_event_loop(
         if scroll_offset > total_items {
             scroll_offset = total_items.saturating_sub(available_height as usize);
         }
+
+        // The box shrinks when the stream ends with fewer items than the
+        // reserved maximum. It is anchored at the top, so the rows it used to
+        // occupy below the new bottom edge have to be wiped by hand.
+        if !fullscreen && tui_height < last_tui_height {
+            for row in tui_height..last_tui_height {
+                execute!(
+                    &mut stdout,
+                    MoveTo(0, original_cursor.1 + row),
+                    Clear(ClearType::CurrentLine)
+                )?;
+            }
+            needs_redraw = true;
+        }
+        last_tui_height = tui_height;
 
         if needs_redraw {
             // Resize buffer if terminal size changed
@@ -1218,6 +1286,50 @@ mod tests {
         let config = TuiConfig::with_height(30);
         let height = config.calculate_height(25);
         assert_eq!(height, 25); // Should be capped at terminal height - 2
+    }
+
+    #[test]
+    fn height_fits_items_once_the_stream_ends() {
+        // `with_height` shows the help line, so chrome is prompt + help = 2 rows.
+        let config = TuiConfig::with_height(20);
+        assert_eq!(config.calculate_height_for(40, Some(3)), 5);
+        assert_eq!(config.calculate_height_for(40, Some(0)), 2);
+    }
+
+    #[test]
+    fn height_reserves_the_maximum_while_streaming() {
+        let config = TuiConfig::with_height(20);
+        // Unknown count: the whole ceiling is held so the box never grows.
+        assert_eq!(config.calculate_height_for(40, None), 20);
+        assert_eq!(config.calculate_height(40), 20);
+    }
+
+    #[test]
+    fn height_flag_is_a_ceiling_not_a_fixed_size() {
+        let config = TuiConfig::with_height(10);
+        // More items than the ceiling allows: clamped to the ceiling.
+        assert_eq!(config.calculate_height_for(40, Some(500)), 10);
+        // Ceiling itself is still clamped to the terminal.
+        assert_eq!(config.calculate_height_for(6, Some(500)), 6);
+    }
+
+    #[test]
+    fn height_without_help_text_spends_one_row_on_chrome() {
+        let mut config = TuiConfig::with_height(20);
+        config.show_help_text = false;
+        assert_eq!(config.calculate_height_for(40, Some(3)), 4);
+    }
+
+    #[test]
+    fn height_saturates_on_absurd_item_counts() {
+        let config = TuiConfig::with_height(30);
+        assert_eq!(config.calculate_height_for(40, Some(usize::MAX)), 30);
+    }
+
+    #[test]
+    fn fullscreen_ignores_the_item_count() {
+        let config = TuiConfig::fullscreen();
+        assert_eq!(config.calculate_height_for(25, Some(1)), 25);
     }
 
     #[test]

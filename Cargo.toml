@@ -60,6 +60,13 @@ name = "ff"
 path = "src/bin/ff.rs"
 required-features = ["cli"]
 
+# Fuzzy file navigator. A separate binary on purpose: `bin/ff` is held to a
+# 1 MiB budget (see flake.nix) and must not pay for this.
+[[bin]]
+name = "ff-nav"
+path = "src/bin/ff_nav.rs"
+required-features = ["tui"]
+
 [lib]
 name = "ff"
 path = "src/lib.rs"

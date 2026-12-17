@@ -24,12 +24,24 @@ pub fn handle_tui_results(selected: Vec<(usize, String)>) -> Vec<String> {
     selected.into_iter().map(|(_, item)| item).collect()
 }
 
+/// Ceiling applied when neither `--height` nor `--height-percentage` is given.
+///
+/// The box still fits its items; this only bounds how large it may get. Taking
+/// the whole terminal as the ceiling would reserve — and so scroll away — the
+/// caller's screen even for a three-item list.
+const DEFAULT_HEIGHT_PERCENTAGE: f32 = 50.0;
+
 /// Build the TUI configuration from parsed options.
 fn build_tui_config(options: &RunOptions) -> TuiConfig {
     TuiConfig {
-        fullscreen: options.height.is_none() && options.height_percentage.is_none(),
+        // Never fullscreen: the box shrinks to fit the items once they have all
+        // arrived, within whichever ceiling applies.
+        fullscreen: false,
         height: options.height,
-        height_percentage: options.height_percentage,
+        height_percentage: match (options.height, options.height_percentage) {
+            (None, None) => Some(DEFAULT_HEIGHT_PERCENTAGE),
+            (_, explicit) => explicit,
+        },
         show_help_text: options.show_help_text,
         show_loading_indicator: true,
         loading_message: None,
@@ -228,6 +240,44 @@ pub fn cli_main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options() -> RunOptions {
+        RunOptions {
+            height: None,
+            height_percentage: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_height_flag_defaults_to_a_half_terminal_ceiling() {
+        let config = build_tui_config(&options());
+        assert!(!config.fullscreen);
+        assert_eq!(config.height, None);
+        assert_eq!(config.height_percentage, Some(DEFAULT_HEIGHT_PERCENTAGE));
+        // 24-row terminal, 3 items: fits the items, well under the ceiling.
+        // The CLI leaves the help line off unless --help-text, so chrome is 1 row.
+        assert_eq!(config.calculate_height_for(24, Some(3)), 4);
+        // 900 items: clamped to half the terminal.
+        assert_eq!(config.calculate_height_for(24, Some(900)), 12);
+    }
+
+    #[test]
+    fn explicit_height_flags_win_over_the_default_ceiling() {
+        let explicit = RunOptions {
+            height: Some(8),
+            ..options()
+        };
+        let config = build_tui_config(&explicit);
+        assert_eq!(config.height, Some(8));
+        assert_eq!(config.height_percentage, None);
+
+        let pct = RunOptions {
+            height_percentage: Some(25.0),
+            ..options()
+        };
+        assert_eq!(build_tui_config(&pct).height_percentage, Some(25.0));
+    }
 
     #[test]
     fn test_handle_tui_results() {

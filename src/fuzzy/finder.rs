@@ -240,6 +240,11 @@ impl FuzzyFinder {
         &self.filtered_items
     }
 
+    /// Get the total number of items ingested, regardless of the current query.
+    pub fn get_total_items(&self) -> usize {
+        self.stream.items().len()
+    }
+
     /// Get the original index for a filtered item at the given position
     pub fn get_original_index(&self, position: usize) -> Option<usize> {
         self.filtered_indices.get(position).cloned()
