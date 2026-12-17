@@ -74,12 +74,16 @@ Usage:
 Options:
       --icons / --no-icons   Nerd Font glyphs per entry type (default: on)
       --stat  / --no-stat    Right-aligned size and modified time (default: on)
+      --fullscreen           Start in fullscreen (Ctrl+F toggles at runtime)
+      --preview-auto         Start with the preview pane open (Ctrl+P toggles)
   -h, --help                 Show this message
   -V, --version              Show version information
 
 Environment:
   FF_NAV_ICONS=0             Same as --no-icons
   FF_NAV_STAT=0              Same as --no-stat
+  FF_NAV_FULLSCREEN=1        Same as --fullscreen
+  FF_NAV_PREVIEW=1           Same as --preview-auto
   FF_NAV_IMAGE_CMD           Image renderer (default: chafa, then viu)
   FF_NAV_EDITOR              Editor for text files ($VISUAL, $EDITOR, then hx)
   FF_NAV_OPENER              System opener (xdg-open, then /usr/bin/open)
@@ -91,6 +95,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut style = Style::from_env();
+    let mut view = View::from_env();
     let mut start: Option<PathBuf> = None;
 
     let mut rest = args.iter();
@@ -109,6 +114,10 @@ fn main() -> Result<()> {
             "--no-icons" => style.icons = false,
             "--stat" => style.stat = true,
             "--no-stat" => style.stat = false,
+            "--fullscreen" => view.fullscreen = true,
+            "--no-fullscreen" => view.fullscreen = false,
+            "--preview-auto" => view.preview = true,
+            "--no-preview-auto" => view.preview = false,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -138,7 +147,7 @@ fn main() -> Result<()> {
     // `ff`'s TUI only needs a blocking pool for preview children, so a
     // current-thread runtime is enough.
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(navigate(start.canonicalize()?, style))
+    runtime.block_on(navigate(start.canonicalize()?, style, view))
 }
 
 /// Which halves of the decoration to draw.
@@ -167,14 +176,43 @@ fn env_disables(name: &str) -> bool {
     matches!(env::var(name).as_deref(), Ok("0" | "false" | "no"))
 }
 
+/// The mirror of [`env_disables`], for switches that default to off.
+fn env_enables(name: &str) -> bool {
+    matches!(env::var(name).as_deref(), Ok("1" | "true" | "yes"))
+}
+
+/// How the finder starts out.
+///
+/// Only a starting point: `Ctrl+F` and `Ctrl+P` move it from here, and wherever
+/// they land carries into the next directory. Worth setting for a launcher that
+/// already owns the whole screen — a tmux `display-popup`, say, where inline
+/// mode just leaves the box floating in an empty window.
+#[derive(Clone, Copy, Default)]
+struct View {
+    fullscreen: bool,
+    preview: bool,
+}
+
+impl View {
+    fn from_env() -> Self {
+        Self {
+            fullscreen: env_enables("FF_NAV_FULLSCREEN"),
+            preview: env_enables("FF_NAV_PREVIEW"),
+        }
+    }
+}
+
 /// The navigation loop. Each pass renders one directory.
-async fn navigate(mut dir: PathBuf, style: Style) -> Result<()> {
+async fn navigate(mut dir: PathBuf, style: Style, view: View) -> Result<()> {
     let self_exe = env::current_exe()?;
     // One config for the whole session. Ctrl+F and Ctrl+P are per-run state in
     // the library, so a fresh config each pass would reset the mode and the
     // preview pane every time you change directory; the resumable entry point
     // writes both back into this one. `configure_for` fills in the real height.
+    // `view` only seeds it -- from here on the config is the live state.
     let mut config = TuiConfig::with_height(0);
+    config.fullscreen = view.fullscreen;
+    config.preview_auto = view.preview;
     loop {
         let entries = list_dir(&dir);
         let Some(selection) = pick(&dir, &entries, &self_exe, &mut config, style).await? else {
@@ -1082,6 +1120,34 @@ mod tests {
         assert_eq!(icon_for(&file("logo.png")), '\u{f03e}');
         // Unknown extensions still get a glyph rather than a blank.
         assert_eq!(icon_for(&file("thing.qqq")), '\u{f15b}');
+    }
+
+    #[test]
+    fn the_starting_view_only_seeds_the_config() {
+        // `view` sets where the session begins; everything after that is the
+        // config's own live state, which `configure_for` must not disturb.
+        let view = View {
+            fullscreen: true,
+            preview: true,
+        };
+        let mut config = TuiConfig::with_height(0);
+        config.fullscreen = view.fullscreen;
+        config.preview_auto = view.preview;
+
+        configure_for(
+            &mut config,
+            Path::new("/tmp"),
+            &[of("..", Kind::Parent)],
+            Path::new("/bin/ff-nav"),
+            ALL,
+        );
+        assert!(config.fullscreen);
+        assert!(config.preview_auto);
+
+        // The default is still inline with the pane hidden.
+        let plain = View::default();
+        assert!(!plain.fullscreen);
+        assert!(!plain.preview);
     }
 
     #[test]

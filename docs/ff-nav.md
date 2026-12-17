@@ -57,6 +57,8 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 |---|---|
 | `--icons` / `--no-icons` | Nerd Font glyph per entry type (default: on) |
 | `--stat` / `--no-stat` | Right-aligned size and modified time (default: on) |
+| `--fullscreen` | Start in fullscreen; `C-f` still toggles (default: inline) |
+| `--preview-auto` | Start with the preview pane open; `C-p` still toggles (default: hidden) |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
 
@@ -146,6 +148,15 @@ Run `tmux source-file ~/.tmux.conf`, then hit `prefix` followed by `C-f`. Keep
 the `-d '#{pane_current_path}'` — without it, popups open in `$HOME` instead of
 wherever you were.
 
+A popup already owns its window, so inline mode just leaves the box floating in
+empty space. `--fullscreen --preview-auto` makes it fill the popup with the
+preview pane open from the first frame:
+
+```tmux
+bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
+  "ff-nav --fullscreen --preview-auto"
+```
+
 ### zsh — plain `C-f`
 
 ```zsh
@@ -193,6 +204,8 @@ back out instead, using the first channel that's available:
 | `FF_NAV_CD_FILE` | file to write the "cd here" path into (see above) |
 | `FF_NAV_ICONS` | `0`, `false` or `no` turns icons off, same as `--no-icons` |
 | `FF_NAV_STAT` | `0`, `false` or `no` turns the size/time column off |
+| `FF_NAV_FULLSCREEN` | `1`, `true` or `yes` starts fullscreen, same as `--fullscreen` |
+| `FF_NAV_PREVIEW` | `1`, `true` or `yes` starts with the pane open, same as `--preview-auto` |
 | `FF_NAV_IMAGE_CMD` | command to render images with; the path is appended. Overrides the `chafa`/`viu` autodetection |
 
 ## Implementation notes
