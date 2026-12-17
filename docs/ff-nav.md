@@ -42,6 +42,7 @@ These are all optional, and `ff-nav` finds them on its own:
 | Tool | What you get |
 |---|---|
 | `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
+| `chafa` or `viu` | images rendered in the preview pane instead of a one-line description |
 | `hx` / any `$EDITOR` | the editor that opens for text files |
 | `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs, archives |
 
@@ -66,7 +67,7 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 | `.` | "cd here" — quits and `cd`s the shell or pane you came from |
 | a text file | opens in `$EDITOR` |
 | an executable file | asks first: `[e]xecute / [o]pen in editor / [c]ancel` |
-| anything else | hands it to the system opener |
+| anything else | hands it to the system opener, and offers your editor if nothing can open it |
 
 Arrow keys move, Enter picks, Esc or Ctrl+C quits. `C-p` shows and hides the
 preview pane, which starts hidden, and `C-f` toggles fullscreen. Both of those
@@ -109,6 +110,28 @@ Icons need a Nerd Font. They're taken from the Font Awesome block that every
 patched font has shipped for years, plus one devicons glyph for `.rs`. If you
 don't have a patched font, pass `--no-icons` or set `FF_NAV_ICONS=0`; the rows
 stay lined up either way.
+
+## Previews
+
+`C-p` opens a pane on the right. Directories list their contents with the same
+icons and colors as the main list, text files go through `bat` if you have it,
+and anything else gets a one-line description of what it is and how big.
+
+Images are rendered in place if `chafa` or `viu` is installed — `chafa` first if
+both are. It has to be a renderer that draws with text and ANSI colors, because
+the pane parses what it gets into its own cell buffer: the kitty and iTerm2
+graphics protocols would arrive as stripped noise rather than a picture, so
+`chafa`'s symbol mode and `viu`'s half-blocks are what work here.
+
+Size is worked out from the terminal, on the assumption that the pane is roughly
+half of it. If you want something else, set `FF_NAV_IMAGE_CMD` to a command of
+your own and size it yourself — the file path gets appended:
+
+```bash
+export FF_NAV_IMAGE_CMD='chafa --format=symbols --size=50x25 --dither=ordered'
+```
+
+If the renderer fails or isn't there, you get the one-line description instead.
 
 ## Shell integration
 
@@ -170,6 +193,7 @@ back out instead, using the first channel that's available:
 | `FF_NAV_CD_FILE` | file to write the "cd here" path into (see above) |
 | `FF_NAV_ICONS` | `0`, `false` or `no` turns icons off, same as `--no-icons` |
 | `FF_NAV_STAT` | `0`, `false` or `no` turns the size/time column off |
+| `FF_NAV_IMAGE_CMD` | command to render images with; the path is appended. Overrides the `chafa`/`viu` autodetection |
 
 ## Implementation notes
 
@@ -185,6 +209,12 @@ back out instead, using the first channel that's available:
   in the template so the item name `ff` appends stays positional even if it
   starts with a dash, and the icon flag tags along so a directory preview matches
   the list it's previewing.
+- The system opener is spawned, not waited on, so a tmux popup can close without
+  hanging around for a GUI app. But a desktop with no handler fails immediately,
+  and that used to be thrown away along with its stderr — which looked exactly
+  like nothing happening. It now gets half a second to either succeed or fail,
+  and a failure is reported with the opener's own reason before offering the
+  editor.
 - `ff-nav` needs the `input` feature on top of `tui`. The stat column converts
   timestamps to local time with `libc::localtime_r`, and `libc` comes in with
   `input`. `bin/ff` already enables both through `cli`, so its size doesn't move.

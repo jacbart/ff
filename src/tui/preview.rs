@@ -384,17 +384,27 @@ pub fn parse_ansi_output(text: &str) -> Vec<StyledLine> {
             }
             // Parse escape sequence
             if chars.next() == Some('[') {
+                // A CSI sequence is parameter bytes (0x30-0x3f), then
+                // intermediates (0x20-0x2f), then one final byte. Collecting
+                // only digits and ';' stopped dead on a private prefix such as
+                // the '?' in `\x1b[?25l`, leaving "25l" to be drawn as text --
+                // which is exactly what a terminal image renderer emits around
+                // its output.
                 let mut params = String::new();
                 while let Some(&next) = chars.peek() {
-                    if next.is_ascii_digit() || next == ';' {
+                    if ('\x30'..='\x3f').contains(&next) {
                         params.push(next);
                         chars.next();
                     } else {
                         break;
                     }
                 }
+                while chars.peek().is_some_and(|c| ('\x20'..='\x2f').contains(c)) {
+                    chars.next();
+                }
                 // Always consume the final char of the CSI sequence
-                if chars.next() == Some('m') {
+                let private = params.starts_with(['?', '<', '=', '>']);
+                if chars.next() == Some('m') && !private {
                     apply_sgr(&params, &mut fg, &mut bg, &mut bold, &mut underline);
                 }
                 // else: non-SGR CSI sequence — skip silently
@@ -730,6 +740,25 @@ mod tests {
         assert!(!lines[0][0].4); // not underline
         assert!(lines[0][1].3); // bold
         assert!(lines[0][1].4); // underline
+    }
+
+    #[test]
+    fn test_parse_ansi_skips_private_csi_sequences() {
+        // chafa and friends bracket their output with cursor hide/show. The
+        // parser used to stop at the '?' and draw the rest as "25l".
+        let lines = parse_ansi_output("\x1b[?25l\x1b[31mred\x1b[0m\x1b[?25h");
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "red");
+        assert_eq!(lines[0][0].1, Some(Color::Red));
+    }
+
+    #[test]
+    fn test_parse_ansi_skips_cursor_movement() {
+        // Any non-SGR final byte, with intermediates, leaves no residue.
+        let lines = parse_ansi_output("a\x1b[2Kb\x1b[1;5Hc");
+        let text: String = lines[0].iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "abc");
     }
 
     #[test]

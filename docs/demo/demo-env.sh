@@ -103,7 +103,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ff = "1.2"
+ff = "1.3"
 tokio = { version = "1", features = ["rt", "macros"] }
 TOML
 

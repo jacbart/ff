@@ -33,10 +33,14 @@ use std::{
     fs,
     io::{self, Read, Write},
     mem,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Rows of chrome `ff` draws around the item list: the prompt and the help line.
@@ -47,6 +51,19 @@ const SNIFF_BYTES: usize = 8192;
 const PREVIEW_LINES: usize = 200;
 /// Past this age a timestamp shows its year instead of a clock time, as in `ls`.
 const RECENT_SECS: u64 = 180 * 24 * 60 * 60;
+/// Extensions that get the image treatment: a magenta name, a picture glyph,
+/// and a rendered preview if a terminal image renderer is installed.
+const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "ico", "tiff",
+];
+/// How long to let the system opener run before assuming it took the file.
+///
+/// A desktop with no handler fails almost immediately, so this only has to
+/// outlast that. Anything still running at the deadline is left alone — waiting
+/// on a GUI app would pin a tmux popup open.
+const OPENER_GRACE: Duration = Duration::from_millis(500);
+/// How often to check on the opener while waiting out `OPENER_GRACE`.
+const OPENER_POLL: Duration = Duration::from_millis(20);
 
 const USAGE: &str = "\
 ff-nav — fuzzy file navigator
@@ -63,6 +80,7 @@ Options:
 Environment:
   FF_NAV_ICONS=0             Same as --no-icons
   FF_NAV_STAT=0              Same as --no-stat
+  FF_NAV_IMAGE_CMD           Image renderer (default: chafa, then viu)
   FF_NAV_EDITOR              Editor for text files ($VISUAL, $EDITOR, then hx)
   FF_NAV_OPENER              System opener (xdg-open, then /usr/bin/open)
   FF_NAV_CD_FILE             File to write the \"cd here\" path into
@@ -400,16 +418,24 @@ enum Category {
 }
 
 fn category(name: &str) -> Category {
+    if is_image(name) {
+        return Category::Media;
+    }
     match extension(name).as_deref() {
         Some(
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tiff" | "mp3"
-            | "flac" | "wav" | "ogg" | "m4a" | "opus" | "mp4" | "mkv" | "webm" | "mov" | "avi",
+            "mp3" | "flac" | "wav" | "ogg" | "m4a" | "opus" | "mp4" | "mkv" | "webm" | "mov"
+            | "avi",
         ) => Category::Media,
         Some("zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "tgz") => {
             Category::Archive
         }
         _ => Category::Other,
     }
+}
+
+/// Whether the name looks like a still image, by extension.
+fn is_image(name: &str) -> bool {
+    extension(name).is_some_and(|ext| IMAGE_EXTS.contains(&ext.as_str()))
 }
 
 /// Lowercased extension, if there is one.
@@ -444,11 +470,9 @@ fn icon_for(entry: &Entry) -> char {
                 Some("rs") => '\u{e7a8}',                          // rust
                 Some("md" | "rst" | "adoc" | "txt") => '\u{f0f6}', // file-text
                 Some("pdf") => '\u{f1c1}',
-                Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tiff") => {
-                    '\u{f03e}' // image
-                }
+                Some(_) if is_image(entry.bare()) => '\u{f03e}', // image
                 Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "opus") => '\u{f001}', // music
-                Some("mp4" | "mkv" | "webm" | "mov" | "avi") => '\u{f03d}',          // video
+                Some("mp4" | "mkv" | "webm" | "mov" | "avi") => '\u{f03d}', // video
                 Some("zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "tgz") => {
                     '\u{f1c6}' // file-archive
                 }
@@ -574,11 +598,73 @@ fn preview(dir: &Path, item: &str, style: Style) {
         print_listing(&path, style);
     } else if meta.len() == 0 {
         println!("(empty file)");
+    } else if is_image(name) && print_image(&path) {
+        // rendered
     } else if is_text(&path) {
         print_text(&path);
     } else {
         println!("{}", describe_binary(&path, meta.len()));
     }
+}
+
+/// Render an image into the preview pane, reporting whether it managed to.
+///
+/// Only renderers that emit text and SGR colors are usable here. The pane parses
+/// ANSI into its own cell buffer, so the kitty and iTerm2 graphics protocols
+/// would come through as stripped noise rather than a picture; chafa's symbol
+/// mode and viu's half-blocks both come through intact.
+///
+/// The output is captured rather than streamed so that a renderer which chokes
+/// on the file leaves no half-drawn mess behind — the caller just falls through
+/// to the one-line description instead.
+fn print_image(path: &Path) -> bool {
+    let (cols, rows) = term_size().unwrap_or((80, 24));
+    // A preview only ever renders while the pane is open, and the pane is the
+    // right half of the split, so half the terminal is a fair estimate.
+    let width = (cols / 2).saturating_sub(2).clamp(20, 120);
+    let height = rows.saturating_sub(2).clamp(10, 40);
+
+    let rendered = match env::var("FF_NAV_IMAGE_CMD") {
+        // A custom command gets the path appended and sizes itself.
+        Ok(template) => Command::new("sh")
+            .arg("-c")
+            .arg(format!("{template} {}", sh_quote(&path.to_string_lossy())))
+            .stdin(Stdio::null())
+            .output(),
+        Err(_) if which("chafa").is_some() => Command::new("chafa")
+            .args(["--format=symbols", &format!("--size={width}x{height}")])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output(),
+        Err(_) if which("viu").is_some() => Command::new("viu")
+            .args(["-w", &width.to_string()])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output(),
+        Err(_) => return false,
+    };
+
+    match rendered {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            io::stdout().write_all(&output.stdout).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// The controlling terminal's size.
+///
+/// A preview runs as a child with its stdio redirected, so the size cannot come
+/// from an inherited descriptor — it has to be asked of `/dev/tty` directly.
+fn term_size() -> Option<(u16, u16)> {
+    let tty = fs::File::open("/dev/tty").ok()?;
+    let mut size: libc::winsize = unsafe { mem::zeroed() };
+    // SAFETY: `TIOCGWINSZ` writes one `winsize` through the pointer. `size` is
+    // live across the call and `tty` is an open descriptor for its duration.
+    if unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) } != 0 {
+        return None;
+    }
+    (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
 /// Show a directory the way the list itself looks: same icons, same colors.
@@ -741,7 +827,13 @@ fn edit(path: &Path) -> Result<()> {
     Err(Command::new(editor).arg(path).exec().into())
 }
 
-/// Hand the file to the desktop, detached so a popup can close immediately.
+/// Hand the file to the desktop.
+///
+/// The opener is not waited on, so a tmux popup can close without hanging
+/// around for a GUI app to quit. But a desktop with no handler for the file
+/// fails *immediately*, and throwing that away was indistinguishable from
+/// nothing happening at all — so give it a moment, and if it has already given
+/// up, say why and offer the editor.
 fn sys_open(path: &Path) -> Result<()> {
     let opener = match env::var("FF_NAV_OPENER") {
         Ok(opener) => Some(opener),
@@ -760,13 +852,61 @@ fn sys_open(path: &Path) -> Result<()> {
         return edit(path);
     };
 
-    Command::new(opener)
+    let mut child = Command::new(&opener)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    Ok(())
+
+    let deadline = Instant::now() + OPENER_GRACE;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            // Still going at the deadline: it took the file. Leave it running.
+            Ok(None) if Instant::now() >= deadline => return Ok(()),
+            Ok(None) => thread::sleep(OPENER_POLL),
+            Err(err) => {
+                eprintln!("ff-nav: {opener}: {err}");
+                return Ok(());
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+
+    // Openers are chatty on failure and most of it is noise; the last line is
+    // usually the one that says what went wrong.
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    offer_editor(
+        path,
+        &opener,
+        stderr.lines().next_back().unwrap_or("").trim(),
+    )
+}
+
+/// Nothing on the system knows what to do with this file. Say so, then offer
+/// the editor — the same choice the executable prompt gives, and a better last
+/// resort than exiting silently.
+fn offer_editor(path: &Path, opener: &str, reason: &str) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if reason.is_empty() {
+        println!("{opener} could not open {name}");
+    } else {
+        println!("{opener} could not open {name}: {reason}");
+    }
+    print!("[o]pen in editor / [c]ancel? ");
+    io::stdout().flush()?;
+    let key = read_key().unwrap_or('c');
+    println!("{key}"); // raw mode does not echo, so show the choice
+    match key {
+        'o' | 'O' => edit(path),
+        _ => Ok(()),
+    }
 }
 
 fn which(program: &str) -> Option<PathBuf> {
@@ -936,8 +1076,20 @@ mod tests {
         assert_eq!(icon_for(&file("Cargo.toml")), '\u{f013}');
         assert_eq!(icon_for(&file("flake.nix")), '\u{f013}');
         assert_eq!(icon_for(&file("Cargo.lock")), '\u{f023}');
+        assert_eq!(icon_for(&file("logo.png")), '\u{f03e}');
         // Unknown extensions still get a glyph rather than a blank.
         assert_eq!(icon_for(&file("thing.qqq")), '\u{f15b}');
+    }
+
+    #[test]
+    fn recognises_images_by_extension() {
+        assert!(is_image("logo.png"));
+        assert!(is_image("PHOTO.JPG"));
+        assert!(is_image("sprite.sheet.webp"));
+        assert!(!is_image("notes.md"));
+        // Video and audio are media for coloring, but nothing renders them.
+        assert!(!is_image("clip.mp4"));
+        assert!(!is_image("noextension"));
     }
 
     #[test]
