@@ -72,10 +72,10 @@ Usage:
   ff-nav [OPTIONS] [DIR]
 
 Options:
-      --icons / --no-icons   Nerd Font glyphs per entry type (default: on)
-      --stat  / --no-stat    Right-aligned size and modified time (default: on)
-      --fullscreen           Start in fullscreen (Ctrl+F toggles at runtime)
-      --preview-auto         Start with the preview pane open (Ctrl+P toggles)
+      --[no-]icons           Nerd Font glyphs per entry type (default: on)
+      --[no-]stat            Right-aligned size and modified time (default: on)
+      --[no-]fullscreen      Start in fullscreen (default: off, Ctrl+F toggles)
+      --[no-]preview-auto    Open the preview pane (default: off, Ctrl+P toggles)
   -h, --help                 Show this message
   -V, --version              Show version information
 

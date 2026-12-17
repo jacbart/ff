@@ -341,8 +341,9 @@ The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
 
 ## 9. Testing
 
-- `cargo test` — 257 tests: 184 unit, 65 integration across
-  `tests/{cli,fuzzy,input}_integration_tests.rs`, 8 doc-tests.
+- `cargo test` — 294 tests: 221 unit (205 in the library, 16 in `ff-nav`),
+  65 integration across `tests/{cli,fuzzy,input}_integration_tests.rs`,
+  8 doc-tests.
 - `cargo test --no-default-features` must also pass (80 tests): it is the gate
   that keeps the matcher free of terminal and network dependencies.
 - `tests/cli_integration_tests.rs` also drives the compiled binary through

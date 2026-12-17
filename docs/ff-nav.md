@@ -57,8 +57,8 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 |---|---|
 | `--icons` / `--no-icons` | Nerd Font glyph per entry type (default: on) |
 | `--stat` / `--no-stat` | Right-aligned size and modified time (default: on) |
-| `--fullscreen` | Start in fullscreen; `C-f` still toggles (default: inline) |
-| `--preview-auto` | Start with the preview pane open; `C-p` still toggles (default: hidden) |
+| `--fullscreen` / `--no-fullscreen` | Start in fullscreen; `C-f` still toggles (default: inline) |
+| `--preview-auto` / `--no-preview-auto` | Start with the preview pane open; `C-p` still toggles (default: hidden) |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
 

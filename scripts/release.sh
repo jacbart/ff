@@ -3,7 +3,7 @@ set -e
 
 # Helper script to prepare a new release locally using Nix
 # Usage: ./scripts/release.sh [version]
-# Example: ./scripts/release.sh 1.3.0
+# Example: ./scripts/release.sh 2.0.0
 
 if [ -z "$1" ]; then
   echo "Usage: $0 <version>"
@@ -26,9 +26,24 @@ echo "Preparing release $VERSION..."
 sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 rm Cargo.toml.bak
 
-# 2. Update Cargo.lock (requires cargo)
+# 2. Update Cargo.lock
 echo "Updating Cargo.lock..."
-cargo check >/dev/null 2>&1 || true
+if command -v cargo &>/dev/null; then
+  cargo check >/dev/null 2>&1 || true
+else
+  # cargo lives in the dev shell, not on PATH.
+  nix develop --command cargo check >/dev/null 2>&1 || true
+fi
+
+# default.nix feeds Cargo.lock straight to buildRustPackage, so a lock that
+# still records the old version fails the Nix build below instead of quietly
+# shipping a mismatched release. Check the `ff` entry, not every dependency.
+lock_version=$(awk '/^name = "ff"$/ { getline; gsub(/^version = "|"$/, ""); print; exit }' Cargo.lock)
+if [ "$lock_version" != "$VERSION" ]; then
+  echo "Error: Cargo.lock records $lock_version, not $VERSION. Run 'cargo check' and retry." >&2
+  git checkout Cargo.toml
+  exit 1
+fi
 
 # 3. Verify Build with Nix
 echo "Verifying build with Nix..."
@@ -48,9 +63,16 @@ fi
 
 # 4. Generate Changelog (optional)
 if command -v git-cliff &>/dev/null; then
-  echo "Generating changelog..."
-  git cliff --tag "$TAG" >CHANGELOG.md
-  git add CHANGELOG.md
+  if grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+    echo "CHANGELOG.md already has a $VERSION section, leaving it alone."
+  else
+    echo "Generating changelog..."
+    # Prepend only the unreleased section. Regenerating the whole file would
+    # overwrite hand-written entries for past releases with the bare commit
+    # subjects git-cliff derives them from.
+    git cliff --tag "$TAG" --unreleased --prepend CHANGELOG.md
+    git add CHANGELOG.md
+  fi
 else
   echo "git-cliff not found, skipping changelog."
 fi

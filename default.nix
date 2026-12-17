@@ -25,9 +25,10 @@ rustPlatform.buildRustPackage {
     export SOURCE_DATE_EPOCH=$(date +%s)
   '';
   meta = with lib; {
-    description = "flake for ${pname} version ${version}";
-    homepage = "https://github.com/jacbart/";
+    description = "A small fuzzy finder for the terminal";
+    homepage = "https://github.com/jacbart/ff";
     license = with licenses; [ mit ];
     maintainers = with maintainers; [ jacbart ];
+    mainProgram = pname;
   };
 }
