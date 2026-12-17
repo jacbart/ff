@@ -206,6 +206,31 @@ pub use tui::create_command_channel;
 #[cfg(feature = "tui")]
 pub use tui::run_tui_with_indicators;
 
+/// Run an interactive TUI with per-item indicators that reports its final view
+/// state back.
+///
+/// [`run_tui_with_indicators`] and [`run_tui_resumable`] crossed: items carry
+/// decoration, *and* `config` is borrowed so the fullscreen mode and the preview
+/// pane survive into the next call. `ff-nav` needs both at once — it decorates
+/// every row with an icon, a type color and a size/time column, and it runs one
+/// pass per directory.
+///
+/// # Arguments
+/// - `command_receiver`: The mpsc receiver for TuiCommand messages
+/// - `multi_select`: If `true`, allows selecting multiple items
+/// - `config`: TUI configuration; the view state is read from and written to it
+///
+/// # Returns
+/// - `Ok(selected_items)`: The list of selected items (index, content) (empty if none selected)
+/// - `Err(e)`: An error occurred during TUI operation
+#[cfg(feature = "tui")]
+pub use tui::run_tui_with_indicators_resumable;
+
+/// Terminal color, re-exported from `crossterm` so that building an
+/// [`ItemIndicator`] does not force a direct dependency on it.
+#[cfg(feature = "tui")]
+pub use crossterm::style::Color;
+
 /// Preview state for the fuzzy finder TUI.
 #[cfg(feature = "tui")]
 pub use tui::PreviewState;

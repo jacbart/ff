@@ -19,7 +19,8 @@ nix build
 ```
 
 This installs two binaries: `ff`, the fuzzy finder, and `ff-nav`, a fuzzy file
-navigator built on the library -- see [`docs/ff-nav.md`](docs/ff-nav.md).
+navigator with icons, type colors and size/time columns -- see
+[`docs/ff-nav.md`](docs/ff-nav.md).
 
 ## Usage
 
@@ -190,7 +191,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 - `ItemIndicator::Warning` -- yellow warning
 - `ItemIndicator::Text(String)` -- custom text
 - `ItemIndicator::ColoredText(String, Color)` -- custom colored text
+- `ItemIndicator::Decorated { .. }` -- a colored glyph, a color for the item text
+  itself, and a dimmed right-aligned trailing column. The trailing column sits
+  outside the matched text, so it can hold metadata the query should not see --
+  this is what gives `ff-nav` its icons, type colors and size/time columns. It is
+  dropped rather than truncated when the pane is too narrow.
 - `ItemIndicator::None` -- no indicator
+
+`Color` is re-exported as `ff::Color`, so building one of these needs no direct
+dependency on crossterm.
 
 ### Configuration
 

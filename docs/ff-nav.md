@@ -1,14 +1,17 @@
 # ff-nav
 
-A fuzzy file navigator built on the `ff` library. It ships as a second binary
-alongside `ff`, so `bin/ff` keeps paying nothing for it and stays inside its
-1 MiB budget.
+A fuzzy file browser for the terminal. Type to filter, Enter to descend, and
+`ff-nav` figures out what to do with whatever you land on.
 
-One process serves the whole session: choosing a directory swaps the item list
-in place instead of re-exec'ing a shell loop, and because the item count is
-known up front the box is sized exactly rather than over-reserved.
+It's a second binary next to `ff` rather than a flag on it, which keeps `ff`
+itself under its 1 MiB budget.
 
-![ff-nav descending into a directory, toggling the preview with Ctrl+P, going back up through "..", and asking before running an executable](demo/ff-nav.gif)
+One process handles the whole walk. Picking a directory swaps the list out in
+place instead of re-running a shell loop, and since it already knows how many
+entries there are, the box is exactly the right height — no reserved rows that
+never get used.
+
+![ff-nav descending into a directory with icons and size/time columns, toggling the preview with Ctrl+P, going back up through "..", and asking before running an executable](demo/ff-nav.gif)
 
 ## Install
 
@@ -25,8 +28,8 @@ nix build
 ./result/bin/ff-nav --help
 ```
 
-Requirements: Rust 1.99+ (see `rust-toolchain.toml`). `cargo install` may warn
-that `pin-project-lite` is yanked in the registry — harmless, it still builds.
+You'll need Rust 1.99+ (see `rust-toolchain.toml`). `cargo install` may warn that
+`pin-project-lite` is yanked in the registry; ignore it, the build is fine.
 
 Make sure `~/.cargo/bin` is on your `PATH`:
 
@@ -34,36 +37,78 @@ Make sure `~/.cargo/bin` is on your `PATH`:
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-Optional, all auto-detected:
+These are all optional, and `ff-nav` finds them on its own:
 
-| Tool | What it buys |
+| Tool | What you get |
 |---|---|
-| `bat` | syntax-highlighted file previews (without it, plain text with line numbers) |
-| `hx` / any `$EDITOR` | the editor opened for text files |
+| `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
+| `hx` / any `$EDITOR` | the editor that opens for text files |
 | `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs, archives |
 
 ## Usage
 
 ```
-ff-nav [dir]                     navigate from dir (default: $PWD)
+ff-nav [OPTIONS] [dir]           navigate from dir (default: $PWD)
 ff-nav --preview <dir> <item>    internal: the preview dispatcher
 ```
+
+| Flag | Effect |
+|---|---|
+| `--icons` / `--no-icons` | Nerd Font glyph per entry type (default: on) |
+| `--stat` / `--no-stat` | Right-aligned size and modified time (default: on) |
+| `-h`, `--help` | Usage |
+| `-V`, `--version` | Version |
 
 | You pick | What happens |
 |---|---|
 | a directory | descends into it |
 | `..` | goes up |
-| `.` | "cd here" — closes and `cd`s the calling shell or pane |
+| `.` | "cd here" — quits and `cd`s the shell or pane you came from |
 | a text file | opens in `$EDITOR` |
-| an executable file | asks: `[e]xecute / [o]pen in editor / [c]ancel` |
+| an executable file | asks first: `[e]xecute / [o]pen in editor / [c]ancel` |
 | anything else | hands it to the system opener |
 
-Arrow keys move, Enter picks, Esc/Ctrl+C quits. **`C-p` toggles the preview
-pane**, which starts hidden, and **`C-f` toggles fullscreen**. Both stick while
-you move around: open the pane once and it stays open as you descend.
+Arrow keys move, Enter picks, Esc or Ctrl+C quits. `C-p` shows and hides the
+preview pane, which starts hidden, and `C-f` toggles fullscreen. Both of those
+stay put as you move: open the pane once and it's still open three directories
+down.
 
-Text and binary are told apart by content, not extension: a NUL byte, invalid
-UTF-8, or more than 5% control characters in the first 8 KiB means binary.
+To decide whether a file is text, `ff-nav` reads the first 8 KiB and looks at the
+bytes rather than trusting the extension. A NUL byte, invalid UTF-8, or more than
+5% control characters means binary.
+
+## How rows look
+
+```
+  docs/                    -  Dec 14 11:03
+  src/                     -  Dec 16 09:12
+  Cargo.toml            1.2K  Dec 16 09:12
+  README.md             8.4K  Dec 14 11:03
+  flake.nix             3.1K  Dec 02 17:44
+```
+
+Every row gets an icon, a color for what the entry is, and a size and modified
+time pinned to the right edge. The colors follow the same habits as `LS_COLORS`:
+directories blue and bold, symlinks cyan, executables green and bold, media
+magenta, archives red, everything else left alone in the terminal's own
+foreground. Directories show `-` instead of a size, since the number you'd get is
+the size of the directory entry itself and tells you nothing. `..` and `.` get no
+columns at all.
+
+Times work like `ls`: a clock time for anything in the last six months, the year
+for anything older.
+
+**The query only ever sees filenames.** None of the decoration is part of the
+item text — it rides alongside it, in the library's `ItemIndicator::Decorated` —
+so searching for `Dec` or `K` won't match every row, and the match underline
+still lands on the right letters. If the list pane gets too narrow to fit both,
+the size and time are dropped rather than the filename cut short. That's what
+happens when `C-p` halves the pane.
+
+Icons need a Nerd Font. They're taken from the Font Awesome block that every
+patched font has shipped for years, plus one devicons glyph for `.rs`. If you
+don't have a patched font, pass `--no-icons` or set `FF_NAV_ICONS=0`; the rows
+stay lined up either way.
 
 ## Shell integration
 
@@ -74,8 +119,9 @@ unbind C-f
 bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' "ff-nav"
 ```
 
-`tmux source-file ~/.tmux.conf`, then `prefix` followed by `C-f`. The
-`-d '#{pane_current_path}'` matters: popups otherwise start in `$HOME`.
+Run `tmux source-file ~/.tmux.conf`, then hit `prefix` followed by `C-f`. Keep
+the `-d '#{pane_current_path}'` — without it, popups open in `$HOME` instead of
+wherever you were.
 
 ### zsh — plain `C-f`
 
@@ -99,20 +145,21 @@ bindkey -M viins '^F' ff-nav-widget
 bindkey -M vicmd '^F' ff-nav-widget
 ```
 
-`C-f` is normally `forward-char`; drop a `bindkey` line to keep it in a given
-keymap. For zsh-helix-mode, add `bindkey -M hxins '^F' ff-nav-widget`.
+`C-f` is normally `forward-char`, so drop whichever `bindkey` line covers a
+keymap you'd rather leave alone. On zsh-helix-mode, add
+`bindkey -M hxins '^F' ff-nav-widget`.
 
 ## How "cd here" reaches the caller
 
-A child process cannot change its parent's directory, so `.` reports the path
-back by whichever channel is available, in order:
+A process can't change its parent's directory, so picking `.` reports the path
+back out instead, using the first channel that's available:
 
-1. `$FF_NAV_CD_FILE` — the path is written there. This is what the zsh widget
-   above uses: it creates a temp file, then `cd`s to whatever lands in it.
-2. Inside tmux — `tmux send-keys` types `cd <dir>` into the calling pane. In a
-   `display-popup` there is no popup "pane", so an untargeted `send-keys` goes
-   to the pane the popup was launched from.
-3. Otherwise — the path is printed on stdout.
+1. `$FF_NAV_CD_FILE` — writes the path to that file. This is what the zsh widget
+   above relies on: it makes a temp file, then `cd`s to whatever shows up in it.
+2. Inside tmux — `tmux send-keys` types `cd <dir>` into the calling pane. A
+   `display-popup` has no pane of its own, so an untargeted `send-keys` lands on
+   the pane the popup came from.
+3. Otherwise — prints the path to stdout.
 
 ## Environment
 
@@ -121,15 +168,26 @@ back by whichever channel is available, in order:
 | `FF_NAV_EDITOR` | editor for text files; falls back to `$VISUAL`, `$EDITOR`, then `hx` |
 | `FF_NAV_OPENER` | system opener; falls back to `xdg-open`, then `/usr/bin/open` |
 | `FF_NAV_CD_FILE` | file to write the "cd here" path into (see above) |
+| `FF_NAV_ICONS` | `0`, `false` or `no` turns icons off, same as `--no-icons` |
+| `FF_NAV_STAT` | `0`, `false` or `no` turns the size/time column off |
 
 ## Implementation notes
 
-- The navigator runs the TUI once per directory through
-  `run_tui_with_config`, feeding it a freshly listed item set. No process is
-  spawned and the terminal is not torn down between steps.
-- Previews re-exec `ff-nav --preview <dir> <item>`. The directory is passed
-  explicitly rather than inherited, because `ff` runs preview commands with the
-  *caller's* working directory, not the listed one.
-- `TuiConfig::with_height(count + 2)` is used as the ceiling. Since
-  `--height` is a maximum that shrinks to fit (see `calculate_height_for`),
-  passing the exact fit means nothing is reserved and then abandoned.
+- Each directory is one call to `run_tui_with_indicators_resumable` with a fresh
+  list of items. Nothing is spawned and the terminal isn't torn down in between.
+  Both halves of that name are doing work: *resumable* is what carries `C-f` and
+  `C-p` from one directory to the next, and *indicators* is what carries the
+  icon, color and stat column — which is why this uses the command channel rather
+  than the plain item channel.
+- Previews re-run `ff-nav [--no-icons] --preview <dir> <item>`. The directory is
+  passed in rather than inherited, because `ff` runs preview commands from the
+  *caller's* working directory, not the one being listed. `--preview` comes last
+  in the template so the item name `ff` appends stays positional even if it
+  starts with a dash, and the icon flag tags along so a directory preview matches
+  the list it's previewing.
+- `ff-nav` needs the `input` feature on top of `tui`. The stat column converts
+  timestamps to local time with `libc::localtime_r`, and `libc` comes in with
+  `input`. `bin/ff` already enables both through `cli`, so its size doesn't move.
+- The height passed in is `count + 2`, which is the exact fit. `--height` is a
+  ceiling that shrinks to fit anyway (see `calculate_height_for`), so handing it
+  the real number means no rows get reserved and then thrown away.

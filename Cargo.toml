@@ -1,6 +1,6 @@
 [package]
 name = "ff"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A small fuzzy finder for the terminal"
@@ -61,11 +61,12 @@ path = "src/bin/ff.rs"
 required-features = ["cli"]
 
 # Fuzzy file navigator. A separate binary on purpose: `bin/ff` is held to a
-# 1 MiB budget (see flake.nix) and must not pay for this.
+# 1 MiB budget (see flake.nix) and must not pay for this. `input` is here for
+# `libc`, which the size/time column needs to convert to local time.
 [[bin]]
 name = "ff-nav"
 path = "src/bin/ff_nav.rs"
-required-features = ["tui"]
+required-features = ["tui", "input"]
 
 [lib]
 name = "ff"

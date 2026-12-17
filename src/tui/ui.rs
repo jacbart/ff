@@ -24,6 +24,12 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+/// Columns of gap between an item's name and its right-aligned trailing column.
+const TRAILING_GAP: u16 = 2;
+/// Name columns that must survive before a trailing column is worth drawing at
+/// all. Below this the column is dropped so the names stay readable.
+const MIN_NAME_COLS: u16 = 12;
+
 /// Built-in spinner frames (Braille dots pattern)
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -56,6 +62,29 @@ pub enum ItemIndicator {
     Error,
     /// Warning indicator
     Warning,
+    /// A fully decorated row: a colored glyph in the indicator slot, a color for
+    /// the item text itself, and a dimmed right-aligned trailing column.
+    ///
+    /// Unlike the other variants this styles the *item*, not just the prefix.
+    /// The trailing column is drawn outside the matched text, so it is never
+    /// scored and never carries match highlighting -- which is the point: it can
+    /// hold metadata like sizes and dates without the query matching against it.
+    ///
+    /// The column is dropped entirely when the pane is too narrow to hold it and
+    /// a usable amount of name, so decorations degrade rather than truncate. An
+    /// empty `trailing` reserves nothing.
+    Decorated {
+        /// Glyph for the two-column indicator slot: drawn as-is, then a space.
+        glyph: String,
+        /// Color for `glyph`.
+        glyph_color: Color,
+        /// Color for the item text on non-cursor rows. `None` leaves it default.
+        text_color: Option<Color>,
+        /// Whether the item text is bold on non-cursor rows.
+        bold: bool,
+        /// Right-aligned, dimmed metadata. Empty means no column at all.
+        trailing: String,
+    },
     /// No indicator
     #[default]
     None,
@@ -937,6 +966,19 @@ pub fn create_command_channel() -> (mpsc::Sender<TuiCommand>, mpsc::Receiver<Tui
     mpsc::channel(1000) // Buffer size of 1000 commands
 }
 
+/// Like [`run_tui_with_indicators`], but resumable: the final view state is
+/// written back into `config`, exactly as [`run_tui_resumable`] does.
+///
+/// This is the combination `ff-nav` needs -- per-item decoration *and* a mode
+/// and preview pane that survive from one directory to the next.
+pub async fn run_tui_with_indicators_resumable(
+    command_receiver: mpsc::Receiver<TuiCommand>,
+    multi_select: bool,
+    config: &mut TuiConfig,
+) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
+    run_event_loop(ItemFeed::Command(command_receiver), multi_select, config).await
+}
+
 /// Run an async interactive TUI with command channel support for per-item indicators
 pub async fn run_tui_with_indicators(
     command_receiver: mpsc::Receiver<TuiCommand>,
@@ -1024,6 +1066,19 @@ fn draw_item_with_indicator<W: Write>(
                 execute!(stdout, SetForegroundColor(Color::Yellow))?;
             }
             execute!(stdout, Print("⚠ "))?;
+            if !is_cursor {
+                execute!(stdout, ResetColor)?;
+            }
+        }
+        // This drawer has no right edge to align against, so only the glyph
+        // carries over; the trailing column is a buffer-renderer feature.
+        Some(ItemIndicator::Decorated {
+            glyph, glyph_color, ..
+        }) => {
+            if !is_cursor {
+                execute!(stdout, SetForegroundColor(*glyph_color))?;
+            }
+            execute!(stdout, Print(format!("{glyph} ")))?;
             if !is_cursor {
                 execute!(stdout, ResetColor)?;
             }
@@ -1232,11 +1287,41 @@ fn draw_item_with_indicator_to_buffer_left(
     let mut col: u16 = 0;
 
     // Determine base styling for this row
-    let (base_fg, base_bg, base_bold) = if is_cursor {
+    let (mut base_fg, base_bg, mut base_bold) = if is_cursor {
         (Some(Color::Yellow), Some(Color::DarkGrey), true)
     } else {
         (None, None, false)
     };
+
+    // `Decorated` is the only variant that styles the item text and claims room
+    // at the right edge, so resolve both before anything is drawn. The cursor row
+    // keeps its own colors, so the highlight bar reads the same on every row.
+    let mut trailing = "";
+    if let Some(ItemIndicator::Decorated {
+        text_color,
+        bold,
+        trailing: metadata,
+        ..
+    }) = indicator
+    {
+        trailing = metadata;
+        if !is_cursor {
+            base_fg = *text_color;
+            base_bold = *bold;
+        }
+    }
+
+    // Reserve the right edge for the trailing column, but only while a usable
+    // amount of name still fits: halving the pane for the preview should cost
+    // the metadata, not the filenames.
+    let trailing_cols = u16::try_from(trailing.chars().count()).unwrap_or(u16::MAX);
+    let reserved = if trailing_cols == 0 || max_col <= trailing_cols + TRAILING_GAP + MIN_NAME_COLS
+    {
+        0
+    } else {
+        trailing_cols + TRAILING_GAP
+    };
+    let name_max_col = max_col - reserved;
 
     // Draw indicator prefix
     match indicator {
@@ -1251,6 +1336,12 @@ fn draw_item_with_indicator_to_buffer_left(
                 false,
                 false,
             );
+        }
+        Some(ItemIndicator::Decorated {
+            glyph, glyph_color, ..
+        }) => {
+            col += buffer.put_str(col, row, glyph, Some(*glyph_color), base_bg, false, false);
+            col += buffer.put_str(col, row, " ", base_fg, base_bg, base_bold, false);
         }
         Some(ItemIndicator::Text(text)) => {
             col += buffer.put_str(col, row, text, base_fg, base_bg, base_bold, false);
@@ -1284,7 +1375,7 @@ fn draw_item_with_indicator_to_buffer_left(
         row,
         item,
         col,
-        max_col,
+        name_max_col,
         is_cursor,
         base_fg,
         base_bg,
@@ -1298,6 +1389,25 @@ fn draw_item_with_indicator_to_buffer_left(
             buffer.put_char(col, row, ' ', base_fg, base_bg, false, false);
             col += 1;
         }
+    }
+
+    // The trailing column lands on top of that fill, right-aligned and dimmed --
+    // Grey rather than DarkGrey on the cursor row, whose background is DarkGrey.
+    if reserved > 0 {
+        let dim = if is_cursor {
+            Color::Grey
+        } else {
+            Color::DarkGrey
+        };
+        buffer.put_str(
+            max_col - trailing_cols,
+            row,
+            trailing,
+            Some(dim),
+            base_bg,
+            false,
+            false,
+        );
     }
 }
 
@@ -1770,6 +1880,136 @@ mod tests {
         .unwrap();
         let output_str = String::from_utf8(output).unwrap();
         assert!(output_str.contains("⚠"));
+    }
+
+    /// Read a row back as plain text, for the decoration tests below.
+    fn row_text(buffer: &ScreenBuffer, row: u16) -> String {
+        (0..buffer.width())
+            .map(|col| buffer.cell(col, row).map(|c| c.ch).unwrap_or(' '))
+            .collect()
+    }
+
+    fn decorated(trailing: &str) -> ItemIndicator {
+        ItemIndicator::Decorated {
+            glyph: "I".to_string(),
+            glyph_color: Color::Blue,
+            text_color: Some(Color::Blue),
+            bold: true,
+            trailing: trailing.to_string(),
+        }
+    }
+
+    #[test]
+    fn decorated_draws_a_glyph_a_colored_name_and_a_right_aligned_column() {
+        let mut buffer = ScreenBuffer::new(40, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "notes.md",
+            false,
+            false,
+            None,
+            Some(&decorated("1.2K")),
+            0,
+            40,
+        );
+
+        // Glyph, space, name -- then the column flush against the right edge.
+        assert_eq!(
+            row_text(&buffer, 0),
+            "I notes.md                          1.2K"
+        );
+
+        // The name takes its color and weight from the indicator; the trailing
+        // column is dimmed regardless.
+        let name = buffer.cell(2, 0).unwrap();
+        assert_eq!(name.fg, Some(Color::Blue));
+        assert!(name.bold);
+        assert_eq!(buffer.cell(1, 0).unwrap().fg, Some(Color::Blue));
+        assert_eq!(buffer.cell(36, 0).unwrap().fg, Some(Color::DarkGrey));
+    }
+
+    #[test]
+    fn decorated_drops_the_column_when_the_pane_is_narrow() {
+        // What happens when Ctrl+P halves the list pane: the metadata goes, the
+        // filename stays.
+        let mut buffer = ScreenBuffer::new(40, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "a-rather-long-filename.md",
+            false,
+            false,
+            None,
+            Some(&decorated("  1.2K  Dec 14 11:03")),
+            0,
+            24,
+        );
+
+        let row = row_text(&buffer, 0);
+        // 24 columns of pane, 20 of which the column would have claimed -- so it
+        // is dropped and the name gets the whole width.
+        assert_eq!(&row[..24], "I a-rather-long-filename");
+        assert!(!row.contains("1.2K"));
+    }
+
+    #[test]
+    fn decorated_keeps_match_highlighting_aligned() {
+        // The glyph must not shift the match offsets, which index the item text.
+        let mut buffer = ScreenBuffer::new(40, 1);
+        let matches = crate::fuzzy::finder::MatchPositions {
+            positions: vec![0, 1],
+            score: 0,
+        };
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "notes.md",
+            false,
+            false,
+            Some(&matches),
+            Some(&decorated("1.2K")),
+            0,
+            40,
+        );
+
+        // "no" is underlined, the "t" after it is not.
+        assert!(buffer.cell(2, 0).unwrap().underline);
+        assert!(buffer.cell(3, 0).unwrap().underline);
+        assert!(!buffer.cell(4, 0).unwrap().underline);
+        // ...and the glyph itself is never treated as part of the name.
+        assert!(!buffer.cell(0, 0).unwrap().underline);
+    }
+
+    #[test]
+    fn decorated_column_survives_the_cursor_highlight_bar() {
+        let mut buffer = ScreenBuffer::new(40, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "notes.md",
+            true,
+            false,
+            None,
+            Some(&decorated("1.2K")),
+            0,
+            40,
+        );
+
+        // The bar spans the whole row, including under the column...
+        for col in 0..40 {
+            assert_eq!(
+                buffer.cell(col, 0).unwrap().bg,
+                Some(Color::DarkGrey),
+                "column {col}"
+            );
+        }
+        // ...and the column lightens so it stays legible against it.
+        assert_eq!(
+            row_text(&buffer, 0).trim_end(),
+            "I notes.md                          1.2K"
+        );
+        assert_eq!(buffer.cell(36, 0).unwrap().fg, Some(Color::Grey));
     }
 
     #[test]

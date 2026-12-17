@@ -162,6 +162,13 @@ impl ScreenBuffer {
         }
     }
 
+    /// Read a cell back. Tests only — the renderer never needs it, so it costs
+    /// the release build nothing.
+    #[cfg(test)]
+    pub fn cell(&self, x: u16, y: u16) -> Option<&Cell> {
+        self.index(x, y).map(|idx| &self.cells[idx])
+    }
+
     /// Set a single cell at the given position.
     pub fn set_cell(&mut self, x: u16, y: u16, cell: Cell) {
         if let Some(idx) = self.index(x, y) {

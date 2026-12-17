@@ -14,6 +14,7 @@ embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 | Path | Responsibility |
 |---|---|
 | `src/bin/ff.rs` | Binary entry point; delegates to `ff::cli_main()`. |
+| `src/bin/ff_nav.rs` | Fuzzy file navigator: directory listing, entry classification (icon/color/stat), preview dispatch, open/`cd` actions. Owns no drawing. |
 | `src/lib.rs` | Public API surface, session handles, build info. |
 | `src/cli/planner.rs` | Pure argv → `CliAction` planning (no I/O). |
 | `src/cli/main.rs` | Executes a `CliAction`: reads input, runs the TUI, prints results. |
@@ -51,7 +52,10 @@ itself, which `cargo check --lib --no-default-features` enforces in CI. Adding a
 immediately.
 
 `src/bin/ff.rs` declares `required-features = ["cli"]`, so a minimal build does
-not try to link a binary whose entry point is compiled out.
+not try to link a binary whose entry point is compiled out. `src/bin/ff_nav.rs`
+declares `["tui", "input"]` — it draws through the TUI and needs `libc` for the
+local-time conversion in its size/time column. `cli` implies both, so `bin/ff`'s
+build is unaffected.
 
 ---
 
@@ -214,6 +218,19 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   borrows the config and writes them back (`fullscreen`, and the pane through
   `preview_auto`); `ff-nav` feeds the same config into every directory, which is
   what makes `Ctrl+F` and `Ctrl+P` stick while you navigate.
+  `run_tui_with_indicators_resumable` is the same deal over the command channel,
+  which is the entry point `ff-nav` actually uses — it needs decoration *and*
+  resumption at once.
+- Per-row decoration is a sibling of the item text, never part of it.
+  `ItemIndicator::Decorated` carries a glyph for the two-column indicator slot,
+  a color and weight for the name, and a right-aligned trailing column, and
+  `draw_item_with_indicator_to_buffer_left` reserves the right edge for that
+  column before drawing the name. This separation is load-bearing: scoring runs
+  on the raw item string while `draw_ansi_item_text` indexes `MatchPositions` by
+  ANSI-stripped offsets, so metadata folded into the item would both be matched
+  by the query and desync the match underline. The trailing column is dropped
+  when fewer than `MIN_NAME_COLS` would survive, so halving the pane for the
+  preview costs the metadata rather than the filenames.
 - `position()` is only queried when stdout is the terminal
   (`layout::stdout_is_terminal`); otherwise the box is reserved at the bottom of
   the screen. Size falls back to `stty size -F /dev/stderr`
@@ -229,10 +246,12 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
 `src/lib.rs` re-exports:
 
 - Engine: `FuzzyFinder`, `fuzzy::{score_match, score_batch, …}`.
-- TUI: `run_tui`, `run_tui_with_config`, `run_tui_with_indicators`,
+- TUI: `run_tui`, `run_tui_with_config`, `run_tui_resumable`,
+  `run_tui_with_indicators`, `run_tui_with_indicators_resumable`,
   `create_items_channel`, `create_command_channel`, `TuiConfig`,
   `ItemIndicator`, `GlobalStatus`, `TuiCommand`, `PreviewState`, `PreviewResult`,
-  `PreviewRule`.
+  `PreviewRule`, `Color` (re-exported from crossterm so that building an
+  indicator needs no direct dependency on it).
 - Sessions: `FuzzyFinderSession`, `FuzzyFinderWithIndicators`, `SessionResult`.
 
 All of these are behind a Cargo feature (see §1.1):
@@ -315,6 +334,7 @@ The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
 | `get_filtered_items() -> &[String]` forces a `String` clone per match per keystroke | Removing it needs an index-based or `Arc<str>` API (breaking). |
 | `PreparedItem` duplicates each item as `clean` + `lower` | Roughly 2× memory per item; see §6. |
 | Inline mode blocks on a cursor-position (DSR) query | A terminal that never answers makes `--height` hang. |
+| Terminal width is read once before the loop, not per frame | Resizing mid-session leaves the preview split and the item pane's right edge at the old width until the finder is re-run. Most visible with `ff-nav`'s trailing column, which then renders past the new edge. |
 | `README`/`lib.rs` used to claim LSH and quicksort | Corrected; scoring uses a tiered stable sort. |
 
 ---

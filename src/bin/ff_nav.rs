@@ -13,20 +13,30 @@
 //! asks (execute / open in the editor / cancel), a text file opens in
 //! `$EDITOR` (default `hx`), and anything else is handed to the system opener.
 //!
+//! Rows are decorated the way a file explorer's are: a Nerd Font icon, a color
+//! for the entry's type, and a right-aligned size and modification time. None
+//! of that is part of the item text, so the query still matches filenames only
+//! -- see [`ItemIndicator::Decorated`].
+//!
 //! "cd here" has to reach the *caller*, so it is reported three ways:
 //! `$FF_NAV_CD_FILE` if set (a shell widget reads it and cds), else `tmux
 //! send-keys` when inside tmux, else printed on stdout.
 
-use ff::{PreviewRule, TuiConfig, create_items_channel, run_tui_resumable};
+use ff::{
+    Color, ItemIndicator, PreviewRule, TuiCommand, TuiConfig, create_command_channel,
+    run_tui_with_indicators_resumable,
+};
 use std::{
     env,
     error::Error,
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
+    mem,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Rows of chrome `ff` draws around the item list: the prompt and the help line.
@@ -35,23 +45,71 @@ const CHROME_ROWS: u16 = 2;
 const SNIFF_BYTES: usize = 8192;
 /// How much of a text file to show in the preview.
 const PREVIEW_LINES: usize = 200;
+/// Past this age a timestamp shows its year instead of a clock time, as in `ls`.
+const RECENT_SECS: u64 = 180 * 24 * 60 * 60;
+
+const USAGE: &str = "\
+ff-nav — fuzzy file navigator
+
+Usage:
+  ff-nav [OPTIONS] [DIR]
+
+Options:
+      --icons / --no-icons   Nerd Font glyphs per entry type (default: on)
+      --stat  / --no-stat    Right-aligned size and modified time (default: on)
+  -h, --help                 Show this message
+  -V, --version              Show version information
+
+Environment:
+  FF_NAV_ICONS=0             Same as --no-icons
+  FF_NAV_STAT=0              Same as --no-stat
+  FF_NAV_EDITOR              Editor for text files ($VISUAL, $EDITOR, then hx)
+  FF_NAV_OPENER              System opener (xdg-open, then /usr/bin/open)
+  FF_NAV_CD_FILE             File to write the \"cd here\" path into
+";
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    let mut style = Style::from_env();
+    let mut start: Option<PathBuf> = None;
 
-    // Preview mode runs as a child of the TUI, so it must stay cheap: no
-    // runtime, no terminal setup, just read and print.
-    if args.first().map(String::as_str) == Some("--preview") {
-        let dir = args.get(1).map(PathBuf::from).unwrap_or_default();
-        let item = args.get(2).cloned().unwrap_or_default();
-        preview(&dir, &item);
-        return Ok(());
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            // Preview mode runs as a child of the TUI, so it must stay cheap:
+            // no runtime, no terminal setup, just read and print. Everything
+            // after this flag is positional -- a filename may start with a dash.
+            "--preview" => {
+                let dir = rest.next().map(PathBuf::from).unwrap_or_default();
+                let item = rest.next().cloned().unwrap_or_default();
+                preview(&dir, &item, style);
+                return Ok(());
+            }
+            "--icons" => style.icons = true,
+            "--no-icons" => style.icons = false,
+            "--stat" => style.stat = true,
+            "--no-stat" => style.stat = false,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("ff-nav {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 => {
+                eprintln!("ff-nav: unknown flag: {flag}");
+                eprintln!("try 'ff-nav --help'");
+                std::process::exit(2);
+            }
+            path => start = Some(PathBuf::from(path)),
+        }
     }
 
-    let start = match args.first() {
-        Some(path) => PathBuf::from(path),
+    let start = match start {
+        Some(path) => path,
         None => env::current_dir()?,
     };
     if !start.is_dir() {
@@ -62,20 +120,46 @@ fn main() -> Result<()> {
     // `ff`'s TUI only needs a blocking pool for preview children, so a
     // current-thread runtime is enough.
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(navigate(start.canonicalize()?))
+    runtime.block_on(navigate(start.canonicalize()?, style))
+}
+
+/// Which halves of the decoration to draw.
+///
+/// Both default to on and can be switched off per invocation, mirroring fex's
+/// `--[no-]icons` and its size/time toggles. Icons need a patched font, so the
+/// flag is the escape hatch for terminals without one.
+#[derive(Clone, Copy)]
+struct Style {
+    icons: bool,
+    stat: bool,
+}
+
+impl Style {
+    fn from_env() -> Self {
+        Self {
+            icons: !env_disables("FF_NAV_ICONS"),
+            stat: !env_disables("FF_NAV_STAT"),
+        }
+    }
+}
+
+/// Read a boolean "off" switch: `0`, `false` and `no` disable, anything else --
+/// including an unset variable -- leaves the default alone.
+fn env_disables(name: &str) -> bool {
+    matches!(env::var(name).as_deref(), Ok("0" | "false" | "no"))
 }
 
 /// The navigation loop. Each pass renders one directory.
-async fn navigate(mut dir: PathBuf) -> Result<()> {
+async fn navigate(mut dir: PathBuf, style: Style) -> Result<()> {
     let self_exe = env::current_exe()?;
     // One config for the whole session. Ctrl+F and Ctrl+P are per-run state in
     // the library, so a fresh config each pass would reset the mode and the
-    // preview pane every time you change directory; `run_tui_resumable` writes
-    // both back into this one. `configure_for` fills in the real height.
+    // preview pane every time you change directory; the resumable entry point
+    // writes both back into this one. `configure_for` fills in the real height.
     let mut config = TuiConfig::with_height(0);
     loop {
         let entries = list_dir(&dir);
-        let Some(selection) = pick(&dir, &entries, &self_exe, &mut config).await? else {
+        let Some(selection) = pick(&dir, &entries, &self_exe, &mut config, style).await? else {
             return Ok(()); // dismissed
         };
 
@@ -97,19 +181,27 @@ async fn navigate(mut dir: PathBuf) -> Result<()> {
 /// Run one pass of the fuzzy finder over `entries`.
 async fn pick(
     dir: &Path,
-    entries: &[String],
+    entries: &[Entry],
     self_exe: &Path,
     config: &mut TuiConfig,
+    style: Style,
 ) -> Result<Option<String>> {
-    let (sender, receiver) = create_items_channel();
+    let (sender, receiver) = create_command_channel();
     for entry in entries {
-        sender.send(entry.clone()).await?;
+        // The decoration travels beside the name rather than inside it, so the
+        // fuzzy query never sees an icon or a date.
+        sender
+            .send(TuiCommand::AddItemWithIndicator(
+                entry.name.clone(),
+                decorate(entry, style),
+            ))
+            .await?;
     }
     drop(sender); // closing the channel is what tells the TUI to size itself
 
-    configure_for(config, dir, entries, self_exe);
+    configure_for(config, dir, entries, self_exe, style);
 
-    let selected = run_tui_resumable(receiver, false, config).await?;
+    let selected = run_tui_with_indicators_resumable(receiver, false, config).await?;
     Ok(selected.into_iter().next().map(|(_, item)| item))
 }
 
@@ -122,7 +214,13 @@ async fn pick(
 /// The ceiling still matters while fullscreen, even though `max_height` ignores
 /// it there: leaving fullscreen re-anchors the inline box from it, so it has to
 /// describe the directory you are in, not the one you opened the pane in.
-fn configure_for(config: &mut TuiConfig, dir: &Path, entries: &[String], self_exe: &Path) {
+fn configure_for(
+    config: &mut TuiConfig,
+    dir: &Path,
+    entries: &[Entry],
+    self_exe: &Path,
+    style: Style,
+) {
     // The count is known, so the ceiling *is* the fit: nothing is over-reserved.
     config.height = Some(
         u16::try_from(entries.len())
@@ -130,20 +228,65 @@ fn configure_for(config: &mut TuiConfig, dir: &Path, entries: &[String], self_ex
             .saturating_add(CHROME_ROWS),
     );
     // Passing `dir` explicitly keeps the child independent of the parent's
-    // working directory.
+    // working directory, and the style flags keep a directory preview looking
+    // like the list it previews. `--preview` goes last so the item `ff` appends
+    // stays positional.
     config.preview_rules = vec![PreviewRule {
         cmd: format!(
-            "{} --preview {}",
+            "{}{} --preview {}",
             sh_quote(&self_exe.to_string_lossy()),
+            if style.icons { "" } else { " --no-icons" },
             sh_quote(&dir.to_string_lossy())
         ),
         exts: Vec::new(),
     }];
 }
 
+// === listing ===
+
+/// What an entry is, which is all the icon and color depend on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// The `..` row.
+    Parent,
+    /// The `.` ("cd here") row.
+    Here,
+    Dir,
+    /// A symlink, to a directory or otherwise.
+    Symlink,
+    /// A regular file with an execute bit set.
+    Exec,
+    File,
+}
+
+/// One listing row, with the metadata the decorated view needs.
+struct Entry {
+    /// What the TUI shows and returns. Directories carry a trailing `/`.
+    name: String,
+    kind: Kind,
+    size: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl Entry {
+    /// The two synthetic rows have no file behind them, so no stat column.
+    fn is_synthetic(&self) -> bool {
+        matches!(self.kind, Kind::Parent | Kind::Here)
+    }
+
+    fn is_dir(&self) -> bool {
+        self.name.ends_with('/')
+    }
+
+    /// The name without the directory marker, for extension lookups.
+    fn bare(&self) -> &str {
+        self.name.trim_end_matches('/')
+    }
+}
+
 /// List `dir` as `..`, `.`, then directories, then files — each sorted, with
 /// directories marked by a trailing slash.
-fn list_dir(dir: &Path) -> Vec<String> {
+fn list_dir(dir: &Path) -> Vec<Entry> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
@@ -152,35 +295,262 @@ fn list_dir(dir: &Path) -> Vec<String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             // `file_type` does not follow symlinks; a symlinked directory should
             // still behave like one here.
-            let is_dir = entry
-                .file_type()
+            let file_type = entry.file_type().ok();
+            let is_symlink = file_type.is_some_and(|t| t.is_symlink());
+            let meta = entry.path().metadata().ok();
+            let is_dir = file_type
                 .map(|t| {
-                    t.is_dir()
-                        || (t.is_symlink() && entry.path().metadata().is_ok_and(|m| m.is_dir()))
+                    t.is_dir() || (t.is_symlink() && meta.as_ref().is_some_and(|m| m.is_dir()))
                 })
                 .unwrap_or(false);
-            if is_dir {
-                dirs.push(format!("{name}/"));
+
+            let kind = if is_symlink {
+                Kind::Symlink
+            } else if is_dir {
+                Kind::Dir
+            } else if meta
+                .as_ref()
+                .is_some_and(|m| m.permissions().mode() & 0o111 != 0)
+            {
+                Kind::Exec
             } else {
-                files.push(name);
+                Kind::File
+            };
+
+            let row = Entry {
+                name: if is_dir { format!("{name}/") } else { name },
+                kind,
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                mtime: meta.and_then(|m| m.modified().ok()),
+            };
+            if is_dir {
+                dirs.push(row)
+            } else {
+                files.push(row)
             }
         }
     }
 
-    dirs.sort_unstable();
-    files.sort_unstable();
+    dirs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     let mut items = Vec::with_capacity(dirs.len() + files.len() + 2);
-    items.push("..".to_string());
-    items.push(".".to_string());
+    items.push(synthetic("..", Kind::Parent));
+    items.push(synthetic(".", Kind::Here));
     items.append(&mut dirs);
     items.append(&mut files);
     items
 }
 
+fn synthetic(name: &str, kind: Kind) -> Entry {
+    Entry {
+        name: name.to_string(),
+        kind,
+        size: 0,
+        mtime: None,
+    }
+}
+
+// === decoration ===
+
+/// Build the TUI decoration for one entry: an icon, a color for the name, and
+/// the right-aligned size/time column.
+fn decorate(entry: &Entry, style: Style) -> ItemIndicator {
+    let (text_color, bold) = color_for(entry);
+    ItemIndicator::Decorated {
+        // The indicator slot is a fixed two columns wide, so with icons off the
+        // glyph becomes a space and the rows stay aligned.
+        glyph: if style.icons {
+            icon_for(entry).to_string()
+        } else {
+            " ".to_string()
+        },
+        glyph_color: text_color.unwrap_or(Color::DarkGrey),
+        text_color,
+        bold,
+        trailing: if style.stat {
+            stat_for(entry)
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// Color and weight for an entry's name, in the spirit of `LS_COLORS`.
+fn color_for(entry: &Entry) -> (Option<Color>, bool) {
+    match entry.kind {
+        Kind::Parent | Kind::Here => (Some(Color::DarkGrey), false),
+        Kind::Dir => (Some(Color::Blue), true),
+        Kind::Symlink => (Some(Color::Cyan), entry.is_dir()),
+        Kind::Exec => (Some(Color::Green), true),
+        Kind::File => match category(entry.bare()) {
+            Category::Media => (Some(Color::Magenta), false),
+            Category::Archive => (Some(Color::Red), false),
+            Category::Other => (None, false),
+        },
+    }
+}
+
+/// The colored groups. Everything else keeps the terminal's default foreground,
+/// which is deliberately the common case: most entries should not shout.
+enum Category {
+    Media,
+    Archive,
+    Other,
+}
+
+fn category(name: &str) -> Category {
+    match extension(name).as_deref() {
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tiff" | "mp3"
+            | "flac" | "wav" | "ogg" | "m4a" | "opus" | "mp4" | "mkv" | "webm" | "mov" | "avi",
+        ) => Category::Media,
+        Some("zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "tgz") => {
+            Category::Archive
+        }
+        _ => Category::Other,
+    }
+}
+
+/// Lowercased extension, if there is one.
+fn extension(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(str::to_lowercase)
+}
+
+/// Nerd Font glyph for an entry.
+///
+/// These all come from the Font Awesome block that every Nerd Font has carried
+/// for years, rather than the newer Material or language-specific blocks, so a
+/// patched font shows a glyph rather than a replacement box.
+fn icon_for(entry: &Entry) -> char {
+    match entry.kind {
+        Kind::Parent => '\u{f062}',  // arrow-up
+        Kind::Here => '\u{f07c}',    // folder-open
+        Kind::Dir => '\u{f07b}',     // folder
+        Kind::Symlink => '\u{f0c1}', // link
+        Kind::Exec => '\u{f120}',    // terminal
+        Kind::File => {
+            // Exact filenames first: these have no useful extension, or one too
+            // generic to classify by.
+            match entry.bare() {
+                ".gitignore" | ".gitattributes" | ".gitmodules" => return '\u{f1d3}', // git
+                "Makefile" | "Justfile" | "justfile" | "Dockerfile" => return '\u{f013}', // gear
+                _ => {}
+            }
+            match extension(entry.bare()).as_deref() {
+                Some("rs") => '\u{e7a8}',                          // rust
+                Some("md" | "rst" | "adoc" | "txt") => '\u{f0f6}', // file-text
+                Some("pdf") => '\u{f1c1}',
+                Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "webp" | "ico" | "tiff") => {
+                    '\u{f03e}' // image
+                }
+                Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "opus") => '\u{f001}', // music
+                Some("mp4" | "mkv" | "webm" | "mov" | "avi") => '\u{f03d}',          // video
+                Some("zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "tgz") => {
+                    '\u{f1c6}' // file-archive
+                }
+                Some("lock") => '\u{f023}',                  // lock
+                Some("db" | "sqlite" | "sql") => '\u{f1c0}', // database
+                Some("toml" | "yaml" | "yml" | "json" | "ini" | "conf" | "nix" | "cfg") => {
+                    '\u{f013}' // gear
+                }
+                Some(
+                    "c" | "h" | "cc" | "cpp" | "hpp" | "go" | "py" | "js" | "mjs" | "cjs" | "ts"
+                    | "tsx" | "jsx" | "sh" | "bash" | "zsh" | "fish" | "lua" | "vim" | "rb"
+                    | "java" | "kt" | "swift" | "zig" | "hs" | "ml" | "ex" | "exs" | "php" | "html"
+                    | "css" | "scss",
+                ) => '\u{f121}', // code
+                _ => '\u{f15b}', // file
+            }
+        }
+    }
+}
+
+/// The right-aligned metadata column: size, two spaces, modified time.
+///
+/// Always exactly 21 columns so the right edges line up down the pane, and
+/// empty for the synthetic rows, which have no file behind them. The size field
+/// is seven wide rather than six because `human_size` can reach `1023.4K`
+/// before it rolls over to the next unit.
+fn stat_for(entry: &Entry) -> String {
+    if entry.is_synthetic() {
+        return String::new();
+    }
+    // A directory's byte count is its dirent block, which tells a reader
+    // nothing; `-` is both honest and what `exa`/`eza` show.
+    let size = if entry.is_dir() {
+        "-".to_string()
+    } else {
+        human_size(entry.size)
+    };
+    let when = entry.mtime.map(format_mtime).unwrap_or_default();
+    format!("{size:>7}  {when:>12}")
+}
+
+/// Format a timestamp the way `ls -l` does: a clock time for the recent past,
+/// the year for anything older. Always 12 columns.
+fn format_mtime(time: SystemTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let Ok(since_epoch) = time.duration_since(UNIX_EPOCH) else {
+        return String::new(); // pre-1970, which no listing needs to render
+    };
+    let stamp = since_epoch.as_secs() as libc::time_t;
+
+    // SAFETY: `localtime_r` reads `stamp` and writes `tm`, both of which are
+    // live for the duration of the call. The reentrant form touches no global
+    // state, so this is sound from any thread. The zeroed `tm` is overwritten
+    // on success and unused on failure.
+    let mut tm: libc::tm = unsafe { mem::zeroed() };
+    if unsafe { libc::localtime_r(&stamp, &mut tm) }.is_null() {
+        return String::new();
+    }
+
+    let month = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("???");
+    // A timestamp in the future reads as recent, which is also what `ls` does.
+    let recent = SystemTime::now()
+        .duration_since(time)
+        .is_ok_and(|age| age.as_secs() < RECENT_SECS)
+        || time > SystemTime::now();
+    if recent {
+        format!(
+            "{month} {:2} {:02}:{:02}",
+            tm.tm_mday, tm.tm_hour, tm.tm_min
+        )
+    } else {
+        format!("{month} {:2}  {}", tm.tm_mday, tm.tm_year + 1900)
+    }
+}
+
+/// SGR escape for a color, for the preview pane.
+///
+/// The pane renders raw ANSI and runs no fuzzy matching, so a directory preview
+/// can be colored directly instead of going through an indicator.
+fn sgr(color: Option<Color>, bold: bool) -> String {
+    let code = match color {
+        Some(Color::Blue) => 34,
+        Some(Color::Cyan) => 36,
+        Some(Color::Green) => 32,
+        Some(Color::Magenta) => 35,
+        Some(Color::Red) => 31,
+        Some(Color::DarkGrey) => 90,
+        _ => 39,
+    };
+    if bold {
+        format!("\x1b[1;{code}m")
+    } else {
+        format!("\x1b[{code}m")
+    }
+}
+
 // === preview ===
 
-fn preview(dir: &Path, item: &str) {
+fn preview(dir: &Path, item: &str, style: Style) {
     let name = item.trim_end_matches('/');
     match name {
         "." => {
@@ -188,7 +558,7 @@ fn preview(dir: &Path, item: &str) {
             return;
         }
         ".." => {
-            print_listing(&dir.join(".."));
+            print_listing(&dir.join(".."), style);
             return;
         }
         _ => {}
@@ -201,7 +571,7 @@ fn preview(dir: &Path, item: &str) {
     };
 
     if meta.is_dir() {
-        print_listing(&path);
+        print_listing(&path, style);
     } else if meta.len() == 0 {
         println!("(empty file)");
     } else if is_text(&path) {
@@ -211,9 +581,16 @@ fn preview(dir: &Path, item: &str) {
     }
 }
 
-fn print_listing(dir: &Path) {
+/// Show a directory the way the list itself looks: same icons, same colors.
+fn print_listing(dir: &Path, style: Style) {
     for entry in list_dir(dir).into_iter().skip(2) {
-        println!("{entry}");
+        let (color, bold) = color_for(&entry);
+        let glyph = if style.icons {
+            format!("{} ", icon_for(&entry))
+        } else {
+            String::new()
+        };
+        println!("{}{glyph}{}\x1b[0m", sgr(color, bold), entry.name);
     }
 }
 
@@ -436,6 +813,29 @@ fn sh_quote(value: &str) -> String {
 mod tests {
     use super::*;
 
+    const ALL: Style = Style {
+        icons: true,
+        stat: true,
+    };
+
+    fn file(name: &str) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind: Kind::File,
+            size: 1024,
+            mtime: None,
+        }
+    }
+
+    fn of(name: &str, kind: Kind) -> Entry {
+        Entry {
+            name: name.to_string(),
+            kind,
+            size: 0,
+            mtime: None,
+        }
+    }
+
     #[test]
     fn configuring_a_directory_leaves_the_view_state_alone() {
         // The bug: every directory used to build a fresh config, so Ctrl+F and
@@ -444,12 +844,13 @@ mod tests {
         config.fullscreen = true;
         config.preview_auto = true;
 
-        let entries = vec!["..".to_string(), ".".to_string(), "a.txt".to_string()];
+        let entries = vec![of("..", Kind::Parent), of(".", Kind::Here), file("a.txt")];
         configure_for(
             &mut config,
             Path::new("/tmp/one"),
             &entries,
             Path::new("/bin/ff-nav"),
+            ALL,
         );
 
         assert!(config.fullscreen);
@@ -462,12 +863,13 @@ mod tests {
         );
 
         // ...and again for the next directory, with a different listing.
-        let entries = vec!["..".to_string(), ".".to_string()];
+        let entries = vec![of("..", Kind::Parent), of(".", Kind::Here)];
         configure_for(
             &mut config,
             Path::new("/tmp/two"),
             &entries,
             Path::new("/bin/ff-nav"),
+            ALL,
         );
 
         assert!(config.fullscreen);
@@ -482,6 +884,131 @@ mod tests {
     }
 
     #[test]
+    fn carries_the_icon_flag_into_the_preview_child() {
+        let mut config = TuiConfig::with_height(0);
+        let entries = vec![of("..", Kind::Parent)];
+        let plain = Style {
+            icons: false,
+            stat: true,
+        };
+        configure_for(
+            &mut config,
+            Path::new("/tmp"),
+            &entries,
+            Path::new("/bin/ff-nav"),
+            plain,
+        );
+        // The child draws its own listing, so it has to agree about icons.
+        assert!(config.preview_rules[0].cmd.contains("--no-icons"));
+        // ...and `--preview` stays last, so the item `ff` appends is positional.
+        assert!(config.preview_rules[0].cmd.ends_with("--preview '/tmp'"));
+    }
+
+    #[test]
+    fn colors_entries_by_type() {
+        assert_eq!(color_for(&of("src/", Kind::Dir)), (Some(Color::Blue), true));
+        assert_eq!(
+            color_for(&of("link", Kind::Symlink)),
+            (Some(Color::Cyan), false)
+        );
+        // A symlink to a directory keeps the marker, so it reads as bold.
+        assert_eq!(
+            color_for(&of("link/", Kind::Symlink)),
+            (Some(Color::Cyan), true)
+        );
+        assert_eq!(
+            color_for(&of("run.sh", Kind::Exec)),
+            (Some(Color::Green), true)
+        );
+        assert_eq!(color_for(&of("..", Kind::Parent)).0, Some(Color::DarkGrey));
+        assert_eq!(color_for(&file("logo.PNG")).0, Some(Color::Magenta));
+        assert_eq!(color_for(&file("src.tar.gz")).0, Some(Color::Red));
+        // The common case stays the terminal's own foreground.
+        assert_eq!(color_for(&file("notes.md")), (None, false));
+    }
+
+    #[test]
+    fn picks_icons_by_kind_then_name_then_extension() {
+        assert_eq!(icon_for(&of("src/", Kind::Dir)), '\u{f07b}');
+        assert_eq!(icon_for(&of("..", Kind::Parent)), '\u{f062}');
+        assert_eq!(icon_for(&file("main.rs")), '\u{e7a8}');
+        assert_eq!(icon_for(&file(".gitignore")), '\u{f1d3}');
+        assert_eq!(icon_for(&file("Cargo.toml")), '\u{f013}');
+        assert_eq!(icon_for(&file("flake.nix")), '\u{f013}');
+        assert_eq!(icon_for(&file("Cargo.lock")), '\u{f023}');
+        // Unknown extensions still get a glyph rather than a blank.
+        assert_eq!(icon_for(&file("thing.qqq")), '\u{f15b}');
+    }
+
+    #[test]
+    fn stat_column_is_a_fixed_width() {
+        // Every row has to be the same width or the right edges will not align.
+        let mut entry = file("a.txt");
+        entry.mtime = Some(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+        let stat = stat_for(&entry);
+        assert_eq!(stat.chars().count(), 21, "{stat:?}");
+        assert!(stat.starts_with("   1.0K  "), "{stat:?}");
+
+        // Even the widest size `human_size` produces still fits its field.
+        let mut big = file("big.bin");
+        big.size = 1_047_962; // 1023.4K -- one unit short of rolling over to M
+        assert_eq!(stat_for(&big).chars().count(), 21);
+        assert!(
+            stat_for(&big).starts_with("1023.4K  "),
+            "{:?}",
+            stat_for(&big)
+        );
+
+        // Directories report `-`, since their byte count means nothing.
+        let dir = of("src/", Kind::Dir);
+        assert_eq!(stat_for(&dir).chars().count(), 21);
+        assert!(stat_for(&dir).starts_with("      -"));
+
+        // The synthetic rows get no column at all.
+        assert_eq!(stat_for(&of("..", Kind::Parent)), "");
+        assert_eq!(stat_for(&of(".", Kind::Here)), "");
+    }
+
+    #[test]
+    fn formats_timestamps_in_twelve_columns() {
+        // Local time, so assert the shape rather than an exact string.
+        let recent = SystemTime::now();
+        assert_eq!(format_mtime(recent).chars().count(), 12);
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let formatted = format_mtime(old);
+        assert_eq!(formatted.chars().count(), 12);
+        assert!(formatted.ends_with("2001"), "{formatted:?}");
+    }
+
+    #[test]
+    fn decoration_keeps_the_slot_two_columns_wide() {
+        let entry = file("notes.md");
+        let ItemIndicator::Decorated {
+            glyph, trailing, ..
+        } = decorate(&entry, ALL)
+        else {
+            panic!("expected a decorated row");
+        };
+        assert_eq!(glyph.chars().count(), 1);
+        assert_eq!(trailing.chars().count(), 21);
+
+        // With both toggles off the row is bare again, but still aligned: the
+        // glyph becomes a space and the trailing column disappears.
+        let bare = Style {
+            icons: false,
+            stat: false,
+        };
+        let ItemIndicator::Decorated {
+            glyph, trailing, ..
+        } = decorate(&entry, bare)
+        else {
+            panic!("expected a decorated row");
+        };
+        assert_eq!(glyph, " ");
+        assert_eq!(trailing, "");
+    }
+
+    #[test]
     fn quotes_awkward_paths_for_sh() {
         assert_eq!(sh_quote("/tmp/a b"), "'/tmp/a b'");
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
@@ -493,12 +1020,33 @@ mod tests {
         fs::create_dir(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("a.txt"), "hi").unwrap();
 
-        let items = list_dir(dir.path());
+        let items: Vec<String> = list_dir(dir.path()).into_iter().map(|e| e.name).collect();
         assert_eq!(items[0], "..");
         assert_eq!(items[1], ".");
         // Directories sort ahead of files and carry a trailing slash.
         assert_eq!(items[2], "sub/");
         assert_eq!(items[3], "a.txt");
+    }
+
+    #[test]
+    fn listing_carries_kind_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let items = list_dir(dir.path());
+        let by_name = |n: &str| items.iter().find(|e| e.name == n).unwrap();
+
+        assert_eq!(by_name("..").kind, Kind::Parent);
+        assert_eq!(by_name(".").kind, Kind::Here);
+        assert_eq!(by_name("sub/").kind, Kind::Dir);
+        assert_eq!(by_name("a.txt").kind, Kind::File);
+        assert_eq!(by_name("a.txt").size, 5);
+        assert!(by_name("a.txt").mtime.is_some());
+        assert_eq!(by_name("run.sh").kind, Kind::Exec);
     }
 
     #[test]
