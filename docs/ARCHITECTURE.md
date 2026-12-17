@@ -209,6 +209,11 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   terminal was resized meanwhile. Teardown is two independent questions: leave
   the alternate screen if it is up, and clean the inline rows if any were ever
   anchored — a session can need both.
+- The mode and the preview pane are per-run state, so a caller that runs the
+  finder once per screen would reset both every time. `run_tui_resumable`
+  borrows the config and writes them back (`fullscreen`, and the pane through
+  `preview_auto`); `ff-nav` feeds the same config into every directory, which is
+  what makes `Ctrl+F` and `Ctrl+P` stick while you navigate.
 - `position()` is only queried when stdout is the terminal
   (`layout::stdout_is_terminal`); otherwise the box is reserved at the bottom of
   the screen. Size falls back to `stty size -F /dev/stderr`

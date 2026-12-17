@@ -59,7 +59,8 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 | anything else | hands it to the system opener |
 
 Arrow keys move, Enter picks, Esc/Ctrl+C quits. **`C-p` toggles the preview
-pane**, which starts hidden.
+pane**, which starts hidden, and **`C-f` toggles fullscreen**. Both stick while
+you move around: open the pane once and it stays open as you descend.
 
 Text and binary are told apart by content, not extension: a NUL byte, invalid
 UTF-8, or more than 5% control characters in the first 8 KiB means binary.

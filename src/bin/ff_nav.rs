@@ -17,7 +17,7 @@
 //! `$FF_NAV_CD_FILE` if set (a shell widget reads it and cds), else `tmux
 //! send-keys` when inside tmux, else printed on stdout.
 
-use ff::{PreviewRule, TuiConfig, create_items_channel, run_tui_with_config};
+use ff::{PreviewRule, TuiConfig, create_items_channel, run_tui_resumable};
 use std::{
     env,
     error::Error,
@@ -68,9 +68,14 @@ fn main() -> Result<()> {
 /// The navigation loop. Each pass renders one directory.
 async fn navigate(mut dir: PathBuf) -> Result<()> {
     let self_exe = env::current_exe()?;
+    // One config for the whole session. Ctrl+F and Ctrl+P are per-run state in
+    // the library, so a fresh config each pass would reset the mode and the
+    // preview pane every time you change directory; `run_tui_resumable` writes
+    // both back into this one. `configure_for` fills in the real height.
+    let mut config = TuiConfig::with_height(0);
     loop {
         let entries = list_dir(&dir);
-        let Some(selection) = pick(&dir, &entries, &self_exe).await? else {
+        let Some(selection) = pick(&dir, &entries, &self_exe, &mut config).await? else {
             return Ok(()); // dismissed
         };
 
@@ -90,21 +95,42 @@ async fn navigate(mut dir: PathBuf) -> Result<()> {
 }
 
 /// Run one pass of the fuzzy finder over `entries`.
-async fn pick(dir: &Path, entries: &[String], self_exe: &Path) -> Result<Option<String>> {
+async fn pick(
+    dir: &Path,
+    entries: &[String],
+    self_exe: &Path,
+    config: &mut TuiConfig,
+) -> Result<Option<String>> {
     let (sender, receiver) = create_items_channel();
     for entry in entries {
         sender.send(entry.clone()).await?;
     }
     drop(sender); // closing the channel is what tells the TUI to size itself
 
-    // The count is known, so the ceiling *is* the fit: nothing is over-reserved.
-    let ceiling = u16::try_from(entries.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(CHROME_ROWS);
+    configure_for(config, dir, entries, self_exe);
 
-    let mut config = TuiConfig::with_height(ceiling);
-    // The preview is wired up but hidden until C-p. Passing `dir` explicitly
-    // keeps the child independent of the parent's working directory.
+    let selected = run_tui_resumable(receiver, false, config).await?;
+    Ok(selected.into_iter().next().map(|(_, item)| item))
+}
+
+/// Point `config` at `dir`: the height ceiling for this listing, and the preview
+/// command for this directory.
+///
+/// Everything else is left exactly as the last pass left it — in particular the
+/// mode and the preview pane, which is the whole point of reusing one config.
+///
+/// The ceiling still matters while fullscreen, even though `max_height` ignores
+/// it there: leaving fullscreen re-anchors the inline box from it, so it has to
+/// describe the directory you are in, not the one you opened the pane in.
+fn configure_for(config: &mut TuiConfig, dir: &Path, entries: &[String], self_exe: &Path) {
+    // The count is known, so the ceiling *is* the fit: nothing is over-reserved.
+    config.height = Some(
+        u16::try_from(entries.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(CHROME_ROWS),
+    );
+    // Passing `dir` explicitly keeps the child independent of the parent's
+    // working directory.
     config.preview_rules = vec![PreviewRule {
         cmd: format!(
             "{} --preview {}",
@@ -113,9 +139,6 @@ async fn pick(dir: &Path, entries: &[String], self_exe: &Path) -> Result<Option<
         ),
         exts: Vec::new(),
     }];
-
-    let selected = run_tui_with_config(receiver, false, config).await?;
-    Ok(selected.into_iter().next().map(|(_, item)| item))
 }
 
 /// List `dir` as `..`, `.`, then directories, then files — each sorted, with
@@ -412,6 +435,51 @@ fn sh_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuring_a_directory_leaves_the_view_state_alone() {
+        // The bug: every directory used to build a fresh config, so Ctrl+F and
+        // Ctrl+P were forgotten the moment you moved.
+        let mut config = TuiConfig::with_height(0);
+        config.fullscreen = true;
+        config.preview_auto = true;
+
+        let entries = vec!["..".to_string(), ".".to_string(), "a.txt".to_string()];
+        configure_for(
+            &mut config,
+            Path::new("/tmp/one"),
+            &entries,
+            Path::new("/bin/ff-nav"),
+        );
+
+        assert!(config.fullscreen);
+        assert!(config.preview_auto);
+        assert_eq!(config.height, Some(3 + CHROME_ROWS));
+        assert!(
+            config.preview_rules[0]
+                .cmd
+                .ends_with("--preview '/tmp/one'")
+        );
+
+        // ...and again for the next directory, with a different listing.
+        let entries = vec!["..".to_string(), ".".to_string()];
+        configure_for(
+            &mut config,
+            Path::new("/tmp/two"),
+            &entries,
+            Path::new("/bin/ff-nav"),
+        );
+
+        assert!(config.fullscreen);
+        assert!(config.preview_auto);
+        assert_eq!(config.height, Some(2 + CHROME_ROWS));
+        assert_eq!(config.preview_rules.len(), 1);
+        assert!(
+            config.preview_rules[0]
+                .cmd
+                .ends_with("--preview '/tmp/two'")
+        );
+    }
 
     #[test]
     fn quotes_awkward_paths_for_sh() {

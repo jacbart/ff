@@ -97,7 +97,11 @@ pub struct TuiConfig {
     pub ready_message: Option<String>,
     /// Preview rules (scanned in order; empty exts = default)
     pub preview_rules: Vec<crate::tui::preview::PreviewRule>,
-    /// Auto-show preview on cursor move
+    /// Whether the preview pane starts visible.
+    ///
+    /// `Ctrl+P` toggles it from there. [`run_tui_resumable`] also *reports*
+    /// the pane through this field, writing back whether it was open when the
+    /// finder exited.
     pub preview_auto: bool,
 }
 
@@ -233,7 +237,23 @@ pub async fn run_tui(
 pub async fn run_tui_with_config(
     items_receiver: mpsc::Receiver<String>,
     multi_select: bool,
-    config: TuiConfig,
+    mut config: TuiConfig,
+) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
+    run_event_loop(ItemFeed::Plain(items_receiver), multi_select, &mut config).await
+}
+
+/// Like [`run_tui_with_config`], but resumable: the final view state is written
+/// back into `config`.
+///
+/// `Ctrl+F` and `Ctrl+P` are per-run state, so a caller that runs the finder
+/// repeatedly -- `ff-nav` runs one pass per directory -- otherwise resets both
+/// on every pass. Feeding the same `config` into the next call picks up where
+/// this one left off: [`fullscreen`](TuiConfig::fullscreen) holds the mode and
+/// [`preview_auto`](TuiConfig::preview_auto) whether the pane was open.
+pub async fn run_tui_resumable(
+    items_receiver: mpsc::Receiver<String>,
+    multi_select: bool,
+    config: &mut TuiConfig,
 ) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
     run_event_loop(ItemFeed::Plain(items_receiver), multi_select, config).await
 }
@@ -287,7 +307,7 @@ impl ItemFeed {
 async fn run_event_loop(
     mut feed: ItemFeed,
     multi_select: bool,
-    mut config: TuiConfig,
+    config: &mut TuiConfig,
 ) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
     let mut fuzzy_finder = FuzzyFinder::new(multi_select);
     let mut stdout = io::stderr();
@@ -689,7 +709,7 @@ async fn run_event_loop(
             maybe_update_preview(
                 &fuzzy_finder,
                 &mut preview_state,
-                &config,
+                config,
                 &preview_tx,
                 &mut preview_task,
             );
@@ -713,7 +733,7 @@ async fn run_event_loop(
                         maybe_update_preview(
                             &fuzzy_finder,
                             &mut preview_state,
-                            &config,
+                            config,
                             &preview_tx,
                             &mut preview_task,
                         );
@@ -821,6 +841,11 @@ async fn run_event_loop(
         execute!(&mut stdout, MoveTo(0, original_cursor.1))?;
     }
 
+    // What a resumable caller needs to pick up from (see `run_tui_resumable`).
+    // `fullscreen` is already current -- Ctrl+F writes it in place -- so the pane
+    // is the only half left to record.
+    config.preview_auto = preview_state.visible;
+
     Ok(selected_items)
 }
 
@@ -916,9 +941,14 @@ pub fn create_command_channel() -> (mpsc::Sender<TuiCommand>, mpsc::Receiver<Tui
 pub async fn run_tui_with_indicators(
     command_receiver: mpsc::Receiver<TuiCommand>,
     multi_select: bool,
-    config: TuiConfig,
+    mut config: TuiConfig,
 ) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
-    run_event_loop(ItemFeed::Command(command_receiver), multi_select, config).await
+    run_event_loop(
+        ItemFeed::Command(command_receiver),
+        multi_select,
+        &mut config,
+    )
+    .await
 }
 
 /// Draw an item with optional per-item indicator

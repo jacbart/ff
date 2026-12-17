@@ -39,7 +39,7 @@ ff [OPTIONS] [INPUT]
 | `--height-percentage <N>` | Max TUI height as % of terminal |
 | `--fullscreen` | Start in fullscreen (`Ctrl+F` toggles at runtime) |
 | `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode) |
-| `--preview-auto` | Auto-show preview on cursor move |
+| `--preview-auto` | Start with the preview pane visible (`Ctrl+P` toggles it) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
 | `-V`, `--version` | Show version information |

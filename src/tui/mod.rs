@@ -12,5 +12,5 @@ pub use preview::{
 };
 pub use ui::{
     GlobalStatus, ItemIndicator, TuiCommand, TuiConfig, create_command_channel,
-    create_items_channel, run_tui, run_tui_with_config, run_tui_with_indicators,
+    create_items_channel, run_tui, run_tui_resumable, run_tui_with_config, run_tui_with_indicators,
 };

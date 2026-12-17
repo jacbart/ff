@@ -116,6 +116,25 @@ pub use tui::run_tui;
 #[cfg(feature = "tui")]
 pub use tui::run_tui_with_config;
 
+/// Run an interactive TUI that reports its final view state back.
+///
+/// Same as [`run_tui_with_config`], except that `config` is borrowed and
+/// updated: whichever mode `Ctrl+F` left the finder in, and whether `Ctrl+P`
+/// left the preview pane open, are written back before it returns. Passing the
+/// same config to the next call resumes there instead of starting over — which
+/// is how `ff-nav` keeps both settings while you move between directories.
+///
+/// # Arguments
+/// - `items_receiver`: The mpsc receiver for items to search through
+/// - `multi_select`: If `true`, allows selecting multiple items
+/// - `config`: TUI configuration; the view state is read from and written to it
+///
+/// # Returns
+/// - `Ok(selected_items)`: The list of selected items (index, content) (empty if none selected)
+/// - `Err(e)`: An error occurred during TUI operation
+#[cfg(feature = "tui")]
+pub use tui::run_tui_resumable;
+
 /// Create an mpsc channel for sending items to the TUI.
 ///
 /// # Returns
