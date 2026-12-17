@@ -132,7 +132,8 @@ fn list_dir(dir: &Path) -> Vec<String> {
             let is_dir = entry
                 .file_type()
                 .map(|t| {
-                    t.is_dir() || (t.is_symlink() && entry.path().metadata().is_ok_and(|m| m.is_dir()))
+                    t.is_dir()
+                        || (t.is_symlink() && entry.path().metadata().is_ok_and(|m| m.is_dir()))
                 })
                 .unwrap_or(false);
             if is_dir {
