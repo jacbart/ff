@@ -8,6 +8,8 @@ One process serves the whole session: choosing a directory swaps the item list
 in place instead of re-exec'ing a shell loop, and because the item count is
 known up front the box is sized exactly rather than over-reserved.
 
+![ff-nav descending into a directory, toggling the preview with Ctrl+P, going back up through "..", and asking before running an executable](demo/ff-nav.gif)
+
 ## Install
 
 ```bash

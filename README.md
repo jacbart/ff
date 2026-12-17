@@ -1,6 +1,9 @@
-# ff - Fast Fuzzy Finder
+# ff - Fuzzy Finder
 
-A fast fuzzy finder for the terminal. Prioritizes speed over precision -- designed for quick interactive filtering.
+A fuzzy-finder toolkit for the terminal: a <1 MiB CLI, a navigator built on it,
+and the library both share.
+
+![ff over a directory listing: the box fits its items, typing filters, Esc clears the query, and the selection lands on stdout](docs/demo/ff-basic.gif)
 
 ## Installation
 
@@ -74,6 +77,11 @@ ls | ff -p auto --preview-auto
 ls | ff -p 'bat --color=always {rs,toml}' -p 'glow {md}' -p 'cat' --preview-auto
 ```
 
+The pane starts hidden. `Ctrl+P` toggles it, `Right` focuses it, `Ctrl+D` and
+`Ctrl+U` scroll it half a page at a time:
+
+![Ctrl+P reveals the preview pane; bat highlights the .rs files and the auto rule handles the rest](docs/demo/ff-preview.gif)
+
 ### Non-interactive filtering
 
 `--filter` prints every match and exits, so ff can drive scripts and pipelines:
@@ -88,6 +96,8 @@ ff --filter help ./src/
 # Use the exit code in a script (1 when nothing matches)
 if ff --filter wip list.txt >/dev/null; then echo "found work in progress"; fi
 ```
+
+![multi-select with Tab, then --filter printing matches with no TUI and exiting 1 on no match](docs/demo/ff-filter.gif)
 
 ### Input Sources
 

@@ -71,6 +71,20 @@
               version
               ;
           };
+          # Recording shell for docs/demo/*.tape. Kept out of the default shell
+          # because vhs wraps ffmpeg, ttyd and chromium — a closure nobody
+          # building the crate should have to fetch.
+          demo = pkgs.mkShell {
+            name = "${pname}-demo";
+            packages = [
+              pkgs.vhs
+              # The preview rule in ff-preview.tape, and ff-nav's highlighter.
+              pkgs.bat
+              pkgs.bashInteractive
+              # Record against the pinned build, not whatever is on PATH.
+              self.packages.${pkgs.stdenv.hostPlatform.system}.default
+            ];
+          };
         }
       );
       checks = forAllSystems (
