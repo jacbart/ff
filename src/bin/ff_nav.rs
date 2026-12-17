@@ -636,8 +636,11 @@ fn print_image(path: &Path) -> bool {
             .arg(path)
             .stdin(Stdio::null())
             .output(),
+        // `-b` forces half-blocks: without it viu probes for kitty graphics
+        // support, which the pane cannot render. `-s` takes the first frame of
+        // an animation rather than looping until the preview times out.
         Err(_) if which("viu").is_some() => Command::new("viu")
-            .args(["-w", &width.to_string()])
+            .args(["-b", "-s", "-w", &width.to_string()])
             .arg(path)
             .stdin(Stdio::null())
             .output(),

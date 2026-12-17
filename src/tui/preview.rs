@@ -383,7 +383,24 @@ pub fn parse_ansi_output(text: &str) -> Vec<StyledLine> {
                 current_line.push((std::mem::take(&mut current_text), fg, bg, bold, underline));
             }
             // Parse escape sequence
-            if chars.next() == Some('[') {
+            let introducer = chars.next();
+            // OSC, APC, DCS and PM carry a string payload closed by BEL or by
+            // ST (ESC \). Stopping at the introducer left the payload to be
+            // drawn as text — which is what a terminal image renderer probing
+            // for graphics support would dump into the pane.
+            if matches!(introducer, Some(']' | '_' | 'P' | '^')) {
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' {
+                        chars.next(); // the '\' that closes ST
+                        break;
+                    }
+                }
+                continue;
+            }
+            if introducer == Some('[') {
                 // A CSI sequence is parameter bytes (0x30-0x3f), then
                 // intermediates (0x20-0x2f), then one final byte. Collecting
                 // only digits and ';' stopped dead on a private prefix such as
@@ -751,6 +768,22 @@ mod tests {
         let text: String = lines[0].iter().map(|(t, ..)| t.as_str()).collect();
         assert_eq!(text, "red");
         assert_eq!(lines[0][0].1, Some(Color::Red));
+    }
+
+    #[test]
+    fn test_parse_ansi_skips_string_sequences() {
+        // viu asks the terminal whether it speaks the kitty graphics protocol
+        // before drawing. The payload used to land in the pane as text.
+        let probe = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+        let lines = parse_ansi_output(&format!("{probe}\x1b[32mgreen\x1b[0m"));
+        let text: String = lines[0].iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "green");
+        assert_eq!(lines[0][0].1, Some(Color::Green));
+
+        // OSC closed by BEL rather than ST, the other common spelling.
+        let lines = parse_ansi_output("\x1b]0;a title\x07plain");
+        let text: String = lines[0].iter().map(|(t, ..)| t.as_str()).collect();
+        assert_eq!(text, "plain");
     }
 
     #[test]
