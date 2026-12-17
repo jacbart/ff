@@ -15,6 +15,9 @@ nix build
 ./result/bin/ff --version
 ```
 
+This installs two binaries: `ff`, the fuzzy finder, and `ff-nav`, a fuzzy file
+navigator built on the library -- see [`docs/ff-nav.md`](docs/ff-nav.md).
+
 ## Usage
 
 ```
@@ -29,8 +32,8 @@ ff [OPTIONS] [INPUT]
 | `-m`, `--multi-select` | Enable multi-select mode |
 | `-n`, `--line-number` | Output line numbers (`file:line` for file input) |
 | `-f`, `--filter <QUERY>` | Print matches and exit, no TUI (exit 1 when nothing matches) |
-| `--height <N>` | Set TUI height in lines (non-fullscreen) |
-| `--height-percentage <N>` | Set TUI height as % of terminal (non-fullscreen) |
+| `--height <N>` | Max TUI height in lines (default: 50% of terminal) |
+| `--height-percentage <N>` | Max TUI height as % of terminal |
 | `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode) |
 | `--preview-auto` | Auto-show preview on cursor move |
 | `--help-text` | Show the keyboard help inside the TUI |
@@ -178,6 +181,8 @@ use ff::{TuiConfig, FuzzyFinderSession};
 
 let config = TuiConfig {
     fullscreen: false,
+    // A ceiling, not a fixed size: the box shrinks to fit the items once they
+    // have all arrived. See `TuiConfig::calculate_height_for`.
     height: Some(10),
     height_percentage: None,
     show_help_text: true,

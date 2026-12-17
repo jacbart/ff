@@ -50,12 +50,13 @@ change is considered done.
 ## Layout at a glance
 
 ```
-src/bin/ff.rs      binary entry
+src/bin/ff.rs      binary entry (the `ff` fuzzy finder)
+src/bin/ff_nav.rs  binary entry (`ff-nav`, a navigator built on the library)
 src/cli/           argv planning (planner), execution (main), tty detection
 src/input.rs       file / dir / unix / http / stdin sources
 src/fuzzy/         scoring + finder state + item stream  (no TUI dependencies)
 src/tui/           loop (ui), keys (events), drawing (buffer), preview, layout
-docs/              architecture notes
+docs/              architecture notes, ff-nav guide
 scripts/           release.sh, check-size.sh
 ```
 
@@ -114,7 +115,6 @@ that is the point, so do not "fix" it by widening a feature.
   per *match* to fill `filtered_items` — see `docs/ARCHITECTURE.md` §6 before
   adding work to `update_filter`. Benchmark with
   `cargo test --release --test bench_filter -- --ignored --nocapture`.
-- The library has no feature flags yet; any consumer links the full TUI stack.
 
 ## Commits and releases
 
