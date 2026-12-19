@@ -1,3 +1,21 @@
+## [2.0.1] - 2026-12-19
+
+### 🚀 Features
+
+- `--prompt <text>` sets the text drawn to the left of the query, so a picker
+  can say what it is picking. Defaults to `"> "` as before. The prompt is
+  measured in `char`s rather than display columns, so a double-width glyph
+  shifts the query one column into its right half — prefer a single-width
+  Nerd Font glyph over an emoji
+
+### 🐛 Bug Fixes
+
+- A cancelled finder exited 0 with nothing on stdout, which a caller cannot
+  tell apart from picking an empty line: `cmd "$(... | ff)"` ran `cmd ""`, and
+  a `|| exit 130` guard never fired. Esc on an empty query, `Ctrl+C` and
+  `Ctrl+Q` now exit **130**, matching fzf. `--filter` keeps its exit 1 for "no
+  matches", and `ff-nav` is unaffected — it drives the library, not the CLI
+
 ## [2.0.0] - 2026-12-17
 
 ### ⚠️ Breaking Changes
