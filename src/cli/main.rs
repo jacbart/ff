@@ -49,6 +49,7 @@ fn build_tui_config(options: &RunOptions) -> TuiConfig {
         ready_message: None,
         preview_rules: options.preview_rules.clone(),
         preview_auto: options.preview_auto,
+        prompt: options.prompt.clone(),
     }
 }
 
@@ -166,6 +167,15 @@ fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::err
             .await
             .map_err(|e| e as Box<dyn std::error::Error>)
     })?;
+
+    // fzf-compatible: a cancelled finder exits 130 so that `cmd "$(... | ff)"`
+    // can tell "nothing picked" from "picked an empty line". Esc on an empty
+    // query, Ctrl+C and Ctrl+Q all land here; Enter on a non-empty list always
+    // yields at least the item under the cursor, and Enter on an empty list does
+    // not exit at all, so an empty selection only ever means cancellation.
+    if selected.is_empty() {
+        std::process::exit(130);
+    }
 
     with_stdout(|out| {
         for (index, item) in selected {

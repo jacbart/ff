@@ -44,6 +44,8 @@ pub struct RunOptions {
     pub preview_auto: bool,
     /// Start in fullscreen; Ctrl+F toggles it at runtime either way
     pub fullscreen: bool,
+    /// Prompt drawn left of the query; `None` keeps the default `"> "`
+    pub prompt: Option<String>,
 }
 
 /// Actions that can be performed by the CLI application.
@@ -169,6 +171,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         &value,
                         &mut has_default_preview,
                     )?;
+                }
+                "prompt" => {
+                    let value = take_value(args, &mut idx, inline, "Missing text after --prompt")?;
+                    parsed.options.prompt = Some(value);
                 }
                 "filter" => {
                     let value = take_value(args, &mut idx, inline, "Missing query after --filter")?;
@@ -443,6 +449,31 @@ mod tests {
     fn short_filter_flag_takes_value() {
         let parsed = parse(&["ff", "-f", "app", "apple"]);
         assert_eq!(parsed.filter.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn prompt_flag_takes_a_value() {
+        let parsed = parse(&["ff", "--prompt", "pick> ", "apple"]);
+        assert_eq!(parsed.options.prompt.as_deref(), Some("pick> "));
+        assert_eq!(parsed.positionals, vec!["apple"]);
+    }
+
+    #[test]
+    fn prompt_flag_takes_an_inline_value() {
+        let parsed = parse(&["ff", "--prompt=pick> ", "apple"]);
+        assert_eq!(parsed.options.prompt.as_deref(), Some("pick> "));
+    }
+
+    #[test]
+    fn prompt_defaults_to_none() {
+        let parsed = parse(&["ff", "apple"]);
+        assert_eq!(parsed.options.prompt, None);
+    }
+
+    #[test]
+    fn detects_missing_prompt_text() {
+        let args = to_args(&["ff", "file.txt", "--prompt"]);
+        assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
     }
 
     #[test]

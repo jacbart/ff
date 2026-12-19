@@ -41,9 +41,18 @@ ff [OPTIONS] [INPUT]
 | `--fullscreen` | Start in fullscreen (`Ctrl+F` toggles at runtime) |
 | `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode) |
 | `--preview-auto` | Start with the preview pane visible (`Ctrl+P` toggles it) |
+| `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
 | `-V`, `--version` | Show version information |
+
+A cancelled finder -- Esc on an empty query, `Ctrl+C` or `Ctrl+Q` -- prints
+nothing and exits **130**, the same as fzf, so a caller can tell "nothing picked"
+from "picked an empty line".
+
+`--prompt` is measured in `char`s rather than display columns, so a double-width
+glyph shifts the query one column into its right half. Prefer a single-width
+Nerd Font glyph over an emoji.
 
 Flags may appear before, after, or between inputs. `--` ends flag parsing, so
 `ff -- --file-starting-with-dashes` treats the rest as items. Explicit inputs win

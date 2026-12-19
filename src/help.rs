@@ -21,6 +21,7 @@ pub fn print_usage() {
         "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} for filters)"
     );
     eprintln!("      --preview-auto             Auto-show preview on cursor move");
+    eprintln!("      --prompt <text>            Prompt left of the query (default: \"> \")");
     eprintln!("      --help-text                Show the keyboard help inside the TUI");
     eprintln!("  -h, --help                     Show this help message");
     eprintln!("  -V, --version                  Show version information");

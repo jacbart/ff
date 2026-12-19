@@ -132,6 +132,12 @@ pub struct TuiConfig {
     /// the pane through this field, writing back whether it was open when the
     /// finder exited.
     pub preview_auto: bool,
+    /// Text drawn to the left of the query, or `None` for the default `"> "`.
+    ///
+    /// Counted in `char`s, not display columns, so a double-width glyph here
+    /// shifts the query one column into its right half. Prefer single-width
+    /// characters -- a Nerd Font glyph rather than an emoji.
+    pub prompt: Option<String>,
 }
 
 impl Default for TuiConfig {
@@ -146,6 +152,7 @@ impl Default for TuiConfig {
             ready_message: None,
             preview_rules: Vec::new(),
             preview_auto: false,
+            prompt: None,
         }
     }
 }
@@ -168,6 +175,7 @@ impl TuiConfig {
             ready_message: None,
             preview_rules: Vec::new(),
             preview_auto: false,
+            prompt: None,
         }
     }
 
@@ -183,6 +191,7 @@ impl TuiConfig {
             ready_message: None,
             preview_rules: Vec::new(),
             preview_auto: false,
+            prompt: None,
         }
     }
 
@@ -198,6 +207,7 @@ impl TuiConfig {
             ready_message: None,
             preview_rules: Vec::new(),
             preview_auto: false,
+            prompt: None,
         }
     }
 
@@ -555,7 +565,8 @@ async fn run_event_loop(
 
             // Draw search prompt with global status indicator (row 0 in buffer)
             let mut col: u16 = 0;
-            col += screen_buffer.put_str(col, 0, "> ", Some(Color::Cyan), None, false, false);
+            let prompt = config.prompt.as_deref().unwrap_or("> ");
+            col += screen_buffer.put_str(col, 0, prompt, Some(Color::Cyan), None, false, false);
             col +=
                 screen_buffer.put_str(col, 0, fuzzy_finder.get_query(), None, None, false, false);
 

@@ -77,6 +77,7 @@ argv
           ├─ Source/Items → producer task
           └─ tui::run_tui_with_config(rx, multi_select, TuiConfig)
                └─ Result<Vec<(original_index, String)>>
+                    ├─ empty (cancelled) → exit 130, nothing printed
                     └─ println! to stdout (optionally with line numbers)
 ```
 
@@ -184,11 +185,15 @@ Invariants to preserve:
    `ff | next-command` stays clean.
 3. **Esc is two-stage:** with a non-empty query it clears the query; with an
    empty query it exits.
-4. **The query cache is invalidated** on every `add_items`; it is keyed by the
+4. **An empty selection means cancellation, and exits 130.** `Enter` on a
+   non-empty list always yields at least the row under the cursor, and `Enter`
+   on an empty list does not exit at all, so the CLI can treat "no items
+   selected" as "the user cancelled" and match fzf's exit code.
+5. **The query cache is invalidated** on every `add_items`; it is keyed by the
    exact query string.
-5. **`filtered_items`, `filtered_indices`, and `match_positions` are parallel and
+6. **`filtered_items`, `filtered_indices`, and `match_positions` are parallel and
    equal-length.** Any code path that changes one must change all three.
-6. **Terminal state is restored** regardless of how the loop ends.
+7. **Terminal state is restored** regardless of how the loop ends.
 
 Scoring ranks by tier first, then score, then original index:
 
