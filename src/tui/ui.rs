@@ -8,7 +8,7 @@ use crate::tui::preview::{
     render_preview_to_buffer, spawn_preview_task,
 };
 use crossterm::{
-    cursor::{Hide, MoveTo, Show, position},
+    cursor::{Hide, MoveTo, Show},
     event::{self, Event},
     execute,
     style::{
@@ -359,23 +359,19 @@ async fn run_event_loop(
     enable_raw_mode()?;
     execute!(stdout, Hide)?;
 
-    // Inline mode has to know which row it starts on. `position()` can only
-    // answer when stdout is the terminal (see `layout::stdout_is_terminal`);
-    // otherwise — and if the terminal simply never answers — reserve the box at
-    // the bottom of the screen rather than asking.
+    // Inline mode has to know which row it starts on, so that the box opens
+    // under the caller's prompt and the cursor lands back on it afterwards. Only
+    // if the terminal never answers (see `layout::cursor_position`) is the box
+    // reserved at the bottom of the screen instead.
     //
     // `config.fullscreen` is live state from here on: Ctrl+F flips it, so every
     // branch below has to read the field rather than a copy taken at startup.
     let mut original_cursor = (0, 0);
     let mut reserve_rows = false;
     if !config.fullscreen {
-        if layout::stdout_is_terminal() {
-            match position() {
-                Ok(pos) => original_cursor = pos,
-                Err(_) => reserve_rows = true,
-            }
-        } else {
-            reserve_rows = true;
+        match layout::cursor_position() {
+            Ok(pos) => original_cursor = pos,
+            Err(_) => reserve_rows = true,
         }
     }
 
@@ -798,18 +794,16 @@ async fn run_event_loop(
                             // switch. Wipe it before re-anchoring, or a shorter
                             // box leaves the old one's tail on screen.
                             clear_inline_rows(&mut stdout, original_cursor.1, anchor_height)?;
-                        } else if layout::stdout_is_terminal() {
+                        } else {
                             // A session that started fullscreen never asked
                             // where the cursor was. Ask now — the restored main
                             // screen has it back where the shell left it —
                             // rather than anchoring at row 0 and painting over
                             // the scrollback.
-                            match position() {
+                            match layout::cursor_position() {
                                 Ok(pos) => original_cursor = pos,
                                 Err(_) => reserve_rows = true,
                             }
-                        } else {
-                            reserve_rows = true;
                         }
                         // The terminal may have been resized while we were away;
                         // nothing else refreshes the anchor.

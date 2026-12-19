@@ -213,6 +213,11 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   `run_event_loop`, not a copy taken at startup. `--height` and
   `--height-percentage` do not select the mode; they cap the inline box, which
   otherwise shrinks to fit its items under a 50% ceiling.
+- Inline anchoring needs the cursor row, and asks for it through
+  `tui::layout::cursor_position` rather than crossterm's `cursor::position`,
+  which writes its `ESC[6n` to `io::stdout()` — the caller's capture pipe for
+  every `sel=$(list | ff)`. Only when the terminal does not answer does the box
+  fall back to reserving rows at the bottom of the screen.
 - Switching back from fullscreen wipes the inline rows the alternate screen
   restored, then re-anchors with a fresh `size()` (`anchor_inline`) in case the
   terminal was resized meanwhile. Teardown is two independent questions: leave
