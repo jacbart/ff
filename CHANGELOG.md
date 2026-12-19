@@ -1,3 +1,16 @@
+## [2.0.2] - 2026-12-19
+
+### 🐛 Bug Fixes
+
+- The inline box opened at the bottom of the terminal, half a screen below the
+  prompt that launched it, and left the cursor stranded at column 0 of that row
+  on exit. Both came from never learning where the cursor actually was:
+  crossterm's `cursor::position()` writes its `ESC[6n` to `io::stdout()`, which
+  is the caller's capture pipe for every `sel=$(list | ff)`, so the query was
+  skipped and the rows were reserved at the bottom instead. The TUI draws on
+  stderr, so the query now goes to `/dev/tty` and the box opens directly under
+  the prompt, with the cursor restored to it afterwards
+
 ## [2.0.1] - 2026-12-19
 
 ### 🚀 Features

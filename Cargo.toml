@@ -1,6 +1,6 @@
 [package]
 name = "ff"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 rust-version = "1.99"
 description = "A small fuzzy finder for the terminal"
@@ -22,8 +22,9 @@ tokio = { version = "1.0", optional = true }
 default = ["cli"]
 # The full binary: argument parsing, input sources and the interactive TUI.
 cli = ["tui", "input", "tokio/rt-multi-thread", "tokio/macros"]
-# Interactive terminal UI. Brings in crossterm.
-tui = ["dep:crossterm", "tokio/rt", "tokio/sync"]
+# Interactive terminal UI. Brings in crossterm. libc is for the fd swap in
+# `tui::layout::cursor_position`; the binary already has it through `input`.
+tui = ["dep:crossterm", "dep:libc", "tokio/rt", "tokio/sync"]
 # File, directory, stdin, unix-socket and HTTP item sources.
 input = [
   "dep:libc",
