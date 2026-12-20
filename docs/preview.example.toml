@@ -1,0 +1,133 @@
+# ff-nav preview commands, by extension.
+#
+# Copy to ~/.config/ff-nav/preview.toml (or point $FF_NAV_CONFIG at it) and
+# keep only the sections you want to change. Everything here is already the
+# built-in default, so an empty file and this file behave identically --
+# `ff-nav --tools` shows what is installed and which command each type uses.
+#
+# A section REPLACES the built-in cascade for that extension; the commands in
+# it are tried in order, and the first that exits 0 with output wins. If they
+# all miss, ff-nav still falls back to its own extractor, so a wrong command
+# degrades the preview rather than blanking it.
+#
+# Placeholders:
+#   {}       the file, quoted for the shell. Without it the path is appended.
+#   {cols}   the preview pane's width in columns
+#   {rows}   the preview pane's height in rows
+#   {lines}  how many lines of a file to show (200)
+#
+# Each command runs through `sh -c`, so pipes and redirections work. Keep them
+# fast: ff runs a preview on every cursor move and kills it after 5 seconds,
+# and ff-nav gives each command 1.5 seconds before moving to the next.
+
+# --- text ---------------------------------------------------------------
+
+[rs]
+cmds = ["bat --color=always --style=numbers --line-range=:{lines} {}"]
+
+[md]
+cmds = [
+  "glow -s auto -w {cols} {}",
+  "mdcat --columns {cols} {}",
+  "bat --color=always --style=numbers --line-range=:{lines} {}",
+]
+
+[json]
+cmds = [
+  "bat --color=always --style=numbers --line-range=:{lines} {}",
+  "jq -C . {}",
+]
+
+[csv]
+cmds = [
+  "csvlook --max-rows {lines} {}",
+  "head -n {lines} {} | column -t -s,",
+  "bat --color=always --style=numbers --line-range=:{lines} {}",
+]
+
+# --- documents ----------------------------------------------------------
+
+# Page-limited on purpose: a 600-page book costs the same as a one-pager, and
+# the pane only ever shows the first screenful. The last two entries render
+# page one as a picture, which is the only thing that shows anything at all
+# for a scan -- a PDF with no text layer, where the extractors above succeed
+# and return nothing but whitespace.
+#
+# `pdftoppm` writes a PNG to stdout only when given no output prefix at all;
+# passing `-` quietly writes a file called `-.png` instead.
+[pdf]
+cmds = [
+  "pdftotext -l 5 -layout -nopgbrk {} -",
+  "mutool draw -F txt -o - {} 1-5",
+  "pdftoppm -png -r 50 -singlefile -f 1 -l 1 {} | chafa --format=symbols --size={cols}x{rows} -",
+  "pdftoppm -png -r 50 -singlefile -f 1 -l 1 {} | viu -b -s -w {cols} -",
+]
+
+[docx]
+cmds = ["pandoc -t plain {}", "docx2txt {} -"]
+
+# The pre-XML Office formats are not zip containers, so ff-nav's own extractor
+# cannot reach into them: catdoc and its siblings are all there is.
+[doc]
+cmds = ["catdoc {}"]
+
+[rtf]
+cmds = ["unrtf --text {}", "pandoc -t plain {}"]
+
+[xlsx]
+cmds = [
+  "xlsx2csv {}",
+  "ssconvert -T Gnumeric_stf:stf_csv {} fd://1",
+  "in2csv {}",
+]
+
+[xls]
+cmds = ["xls2csv {}"]
+
+# Nothing fast reads pptx, so the built-in extractor is the whole story. Add
+# something here if you have it.
+[ppt]
+cmds = ["catppt {}"]
+
+[odt]
+cmds = ["odt2txt {}", "pandoc -t plain {}"]
+
+# mupdf reads epub natively and is the quick one.
+[epub]
+cmds = ["mutool draw -F txt -o - {} 1-5", "pandoc -t plain {}"]
+
+# --- archives, media, binaries -------------------------------------------
+
+[zip]
+cmds = ["unzip -l {}"]
+
+# tar decompresses by itself on read, so one command covers .tar, .tgz and
+# every .tar.<codec> spelling.
+[tar]
+cmds = ["tar -tvf {}"]
+
+[7z]
+cmds = ["7z l {}"]
+
+# ffprobe puts its human-readable summary on stderr, which a captured preview
+# never sees, so this asks for the machine-readable form.
+[mp4]
+cmds = [
+  "mediainfo {}",
+  "ffprobe -v error -show_format -show_streams -of default=noprint_wrappers=1 {}",
+]
+
+[db]
+cmds = ["sqlite3 {} .schema"]
+
+# Only renderers that draw with text and ANSI colors work: the pane parses what
+# it gets into its own cell buffer, so the kitty and iTerm2 graphics protocols
+# arrive as stripped noise rather than a picture.
+[png]
+cmds = [
+  "chafa --format=symbols --size={cols}x{rows} {}",
+  "viu -b -s -w {cols} {}",
+]
+
+[bin]
+cmds = ["hexyl --length 2048 {}", "xxd -l 2048 {}"]

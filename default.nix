@@ -36,6 +36,7 @@ rustPlatform.buildRustPackage {
       shell/ff-nav.fish shell/ff-history.fish \
       shell/ff-nav.nu shell/ff-history.nu \
       shell/ff.tmux
+    install -Dm644 -t $out/share/ff docs/preview.example.toml
   '';
   meta = with lib; {
     description = "A small fuzzy finder for the terminal";
