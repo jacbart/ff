@@ -162,23 +162,61 @@ async fn read_from_unix_socket(
     Ok(content.lines().map(|s| s.to_string()).collect())
 }
 
+/// Fetch the body of an `http://` URL with a minimal HTTP/1.0 GET.
+///
+/// HTTP/1.0 with `Connection: close` keeps the client dependency-free: the
+/// server closes the socket at the end of the body, so neither chunked
+/// transfer nor `Content-Length` handling is needed. `https://` is refused up
+/// front -- TLS would need a dependency this binary cannot afford.
+async fn fetch_http_body(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncWriteExt;
+
+    if url.starts_with("https://") {
+        return Err(
+            "https:// is not supported (no TLS built in); pipe it instead: curl -s <url> | ff"
+                .into(),
+        );
+    }
+    let rest = url.strip_prefix("http://").ok_or("not an http:// URL")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, addr) = match authority.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => (h, authority.to_string()),
+        _ => (authority, format!("{authority}:80")),
+    };
+
+    let mut stream = tokio::net::TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("Failed to connect to {addr}: {e}"))?;
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| format!("Failed to send HTTP request: {e}"))?;
+
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .map_err(|e| format!("Failed to read HTTP response: {e}"))?;
+
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("malformed HTTP response: no header/body separator")?;
+    let status_line = head.lines().next().unwrap_or("");
+    let code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if !code.starts_with('2') {
+        return Err(format!("HTTP request failed: {status_line}").into());
+    }
+    Ok(body.to_string())
+}
+
 async fn read_from_http_socket(url: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    // Simple HTTP client implementation without external dependencies
-    let url = url.replace("http://", "").replace("https://", "");
-    let stream = tokio::net::TcpStream::connect(url)
-        .await
-        .map_err(|e| format!("Failed to connect to HTTP socket: {e}"))?;
-
-    // This is a simplified implementation - in practice you'd want proper HTTP parsing
-    let mut reader = BufReader::new(stream);
-    let mut buffer = Vec::new();
-    reader
-        .read_to_end(&mut buffer)
-        .await
-        .map_err(|e| format!("Failed to read from HTTP socket: {e}"))?;
-
-    let content = String::from_utf8_lossy(&buffer);
-    Ok(content.lines().map(|s| s.to_string()).collect())
+    let body = fetch_http_body(url).await?;
+    Ok(body.lines().map(|s| s.to_string()).collect())
 }
 
 async fn read_from_directory(dir_path: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -244,22 +282,8 @@ async fn send_from_http_socket(
     url: &str,
     sender: mpsc::Sender<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Simple HTTP client implementation without external dependencies
-    let url = url.replace("http://", "").replace("https://", "");
-    let stream = tokio::net::TcpStream::connect(url)
-        .await
-        .map_err(|e| format!("Failed to connect to HTTP socket: {e}"))?;
-
-    // This is a simplified implementation - in practice you'd want proper HTTP parsing
-    let mut reader = BufReader::new(stream);
-    let mut buffer = Vec::new();
-    reader
-        .read_to_end(&mut buffer)
-        .await
-        .map_err(|e| format!("Failed to read from HTTP socket: {e}"))?;
-
-    let content = String::from_utf8_lossy(&buffer);
-    for line in content.lines() {
+    let body = fetch_http_body(url).await?;
+    for line in body.lines() {
         if sender.send(line.trim().to_string()).await.is_err() {
             break; // Channel closed
         }
@@ -306,6 +330,65 @@ mod tests {
         assert!(result.is_ok());
         let items = result.unwrap();
         assert_eq!(items, vec!["nonexistent_file.txt"]);
+    }
+
+    #[tokio::test]
+    async fn http_source_sends_a_request_and_returns_the_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 1024];
+            let n = sock.read(&mut req).await.unwrap();
+            let req = String::from_utf8_lossy(&req[..n]).into_owned();
+            sock.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nalpha\nbeta\n")
+                .await
+                .unwrap();
+            req
+        });
+
+        let items = read_input(&format!("http://{addr}/the/list"))
+            .await
+            .unwrap();
+        assert_eq!(items, vec!["alpha", "beta"]);
+
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /the/list HTTP/1.0\r\n"),
+            "request line was: {request:?}"
+        );
+        assert!(request.contains("Host: 127.0.0.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn http_source_reports_non_2xx_statuses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain the request before answering, or the client's write races
+            // the close and sees a reset instead of the status line.
+            let mut req = vec![0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            sock.write_all(b"HTTP/1.0 404 Not Found\r\n\r\ngone\n")
+                .await
+                .unwrap();
+        });
+
+        let err = read_input(&format!("http://{addr}/missing"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("404"), "error was: {err}");
+    }
+
+    #[tokio::test]
+    async fn https_is_refused_with_a_pointer_to_curl() {
+        let err = read_input("https://example.com/list").await.unwrap_err();
+        assert!(err.to_string().contains("curl"), "error was: {err}");
     }
 
     #[tokio::test]

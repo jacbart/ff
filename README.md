@@ -128,8 +128,9 @@ ff accepts input from multiple sources:
 - **Stdin** -- pipe output from another command (`ls | ff`), or name it
   explicitly as `-` (`ls | ff -`)
 - **Inline items** -- pass items directly as arguments (`ff a b c`)
-- **URLs** -- read from HTTP/HTTPS endpoints (`ff https://host/list`) or Unix
-  sockets (`ff unix:///tmp/items.sock`)
+- **URLs** -- read from plain-HTTP endpoints (`ff http://host/list`) or Unix
+  sockets (`ff unix:///tmp/items.sock`). There is no TLS built in, so for
+  `https://` pipe instead: `curl -s https://host/list | ff`
 
 ## Controls
 

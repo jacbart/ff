@@ -105,7 +105,7 @@ or between positionals, and `--` ends flag parsing.
 | Source | Handling |
 |---|---|
 | `unix://path` | `tokio::net::UnixStream` |
-| `http://` / `https://` | TCP connect + manual HTTP request |
+| `http://` | hand-rolled HTTP/1.0 GET (no TLS; `https://` errors, suggesting `curl \| ff`) |
 | `dir:path` | Directory listing, sorted |
 | existing path | File lines, or directory listing |
 | anything else | Whitespace-split inline items |
