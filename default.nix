@@ -36,10 +36,10 @@ rustPlatform.buildRustPackage {
   # measures $out/bin/ff only, so they cost the binary nothing.
   postInstall = ''
     install -Dm644 -t $out/share/ff \
-      shell/ff-nav.zsh shell/ff-history.zsh \
-      shell/ff-nav.bash shell/ff-history.bash \
-      shell/ff-nav.fish shell/ff-history.fish \
-      shell/ff-nav.nu shell/ff-history.nu \
+      shell/ff-nav.zsh shell/ff-history.zsh shell/ff-notes.zsh \
+      shell/ff-nav.bash shell/ff-history.bash shell/ff-notes.bash \
+      shell/ff-nav.fish shell/ff-history.fish shell/ff-notes.fish \
+      shell/ff-nav.nu shell/ff-history.nu shell/ff-notes.nu \
       shell/ff.tmux
     install -Dm644 -t $out/share/ff docs/preview.example.toml
   '';

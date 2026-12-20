@@ -27,6 +27,26 @@ bind-key C-f send-keys C-f
 # bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
 #   "ff-nav --fullscreen --preview-auto"
 
+# prefix + C-n opens your notes in a popup. This one is *not* commented out,
+# because a popup is a fine place for notes: the "." entry's "cd here" is beside
+# the point when you came to open a file, and a popup gives the editor a window
+# of its own.
+#
+# There is deliberately no `-d` here, unlike the C-f popup above: tmux does not
+# expand `$NOTES_DIR` in `-d`, so the directory rides along as ff-nav's argument
+# inside `-E`, where the shell expands it. tmux also has to *have* the variable
+# -- it inherits the environment the server was started with, so add
+# `set-environment -g NOTES_DIR ~/notes` if the server predates it.
+#
+# A popup has no command line, so this half only browses. Creating a note from
+# what you have typed is the shell widget's job (ff-notes.zsh / .bash / .fish /
+# .nu); to route prefix + C-n there instead, swap the binding for:
+#
+#   bind-key C-n send-keys C-n
+unbind C-n
+bind-key C-n display-popup -y 55% -h 75% -w 75% -E \
+  "ff-nav --fullscreen --preview-auto \"\${NOTES_DIR:-\$HOME/notes}\""
+
 # Let C-h/C-j/C-k/C-l fall through to ff and ff-nav instead of switching panes,
 # so the finder keeps its own bindings while it is on screen. Drop this block if
 # you do not use those keys for pane navigation.

@@ -24,9 +24,9 @@ PDFs, Word documents, spreadsheets, archives and more, through whichever tools
 you have installed -- `ff-nav --tools` says which. See
 [`docs/ff-nav.md`](docs/ff-nav.md).
 
-To get the two keys the author actually uses -- `C-f` to navigate and open,
-`C-r` to search history -- source the widgets in [`shell/`](shell/) for zsh,
-bash, fish or nushell, plus the tmux bindings. See
+To get the three keys the author actually uses -- `C-f` to navigate and open,
+`C-r` to search history, `C-n` for notes -- source the widgets in
+[`shell/`](shell/) for zsh, bash, fish or nushell, plus the tmux bindings. See
 [`docs/WORKFLOW.md`](docs/WORKFLOW.md) for setup and for using `ff` in scripts
 of your own.
 

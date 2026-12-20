@@ -1,20 +1,21 @@
 # Using ff and ff-nav in a workflow
 
 `ff` and `ff-nav` are two binaries that do one thing each. This page is about
-what they look like once they are wired into a shell: two keys you press without
-thinking, and a way to build pickers of your own.
+what they look like once they are wired into a shell: three keys you press
+without thinking, and a way to build pickers of your own.
 
 If you only want the reference for a flag or an environment variable, that lives
 in [`README.md`](../README.md) (`ff`) and [`ff-nav.md`](ff-nav.md) (`ff-nav`).
 
-## The two keys
+## The three keys
 
 | Key | What it does |
 |---|---|
 | `C-f` | Fuzzy-navigate from the current directory. Enter descends, `.` cds your shell there, a file opens in your editor or the system opener. |
 | `C-r` | Fuzzy-search shell history, starting from whatever you had already typed. The picked command lands on the command line, ready to edit or run. |
+| `C-n` | Notes. An empty command line browses `$NOTES_DIR`; anything you have typed becomes the title of a new dated `.md` file, opened in your editor. |
 
-Both run **inline in the pane you are already in** — the box is drawn over a few
+All three run **inline in the pane you are already in** — the box is drawn over a few
 rows above the prompt and then cleaned up, so nothing takes over the screen and
 nothing has to be torn down.
 
@@ -28,10 +29,10 @@ in your history and cannot be undone by a cancel. Run it in the pane.
 The ready-made widgets are in [`shell/`](../shell/):
 
 ```
-shell/ff-nav.zsh    shell/ff-history.zsh
-shell/ff-nav.bash   shell/ff-history.bash
-shell/ff-nav.fish   shell/ff-history.fish
-shell/ff-nav.nu     shell/ff-history.nu
+shell/ff-nav.zsh    shell/ff-history.zsh    shell/ff-notes.zsh
+shell/ff-nav.bash   shell/ff-history.bash   shell/ff-notes.bash
+shell/ff-nav.fish   shell/ff-history.fish   shell/ff-notes.fish
+shell/ff-nav.nu     shell/ff-history.nu     shell/ff-notes.nu
 shell/ff.tmux
 ```
 
@@ -54,6 +55,7 @@ where the files live:
 # ~/.zshrc
 source $FF_SHELL/ff-nav.zsh
 source $FF_SHELL/ff-history.zsh
+source $FF_SHELL/ff-notes.zsh
 ```
 
 Source `ff-history.zsh` **after** fzf's `key-bindings.zsh` if you use both: fzf
@@ -65,7 +67,12 @@ keymap as well:
 ```zsh
 bindkey -M hxins '^F' ff-nav-widget
 bindkey -M hxins '^R' ff-history-widget
+bindkey -M hxins '^N' ff-notes-widget
 ```
+
+Not optional there: zsh-helix-mode points `main` at its own keymap, so the
+`bindkey -M emacs` lines inside the widget files land somewhere nothing reads
+and the keys appear to do nothing.
 
 ### bash
 
@@ -73,6 +80,7 @@ bindkey -M hxins '^R' ff-history-widget
 # ~/.bashrc
 source "$FF_SHELL/ff-nav.bash"
 source "$FF_SHELL/ff-history.bash"
+source "$FF_SHELL/ff-notes.bash"
 ```
 
 These use `bind -x`, which runs the function in the current shell — that is what
@@ -84,6 +92,7 @@ lets `C-f`'s `cd` reach your prompt.
 # ~/.config/fish/conf.d/ff.fish
 source $FF_SHELL/ff-nav.fish
 source $FF_SHELL/ff-history.fish
+source $FF_SHELL/ff-notes.fish
 ```
 
 Re-source them if you change `fish_key_bindings` at runtime; fish rebuilds the
@@ -95,6 +104,7 @@ binding table and drops anything added outside it.
 # ~/.config/nushell/config.nu
 source /path/to/share/ff/ff-nav.nu
 source /path/to/share/ff/ff-history.nu
+source /path/to/share/ff/ff-notes.nu
 ```
 
 `source` needs a literal path in nushell — no variable. These append to
@@ -124,16 +134,64 @@ commented `display-popup` alternative. Two things matter there:
 were; and `--fullscreen --preview-auto`, because a popup already owns its window
 and an inline box would float in the middle of it.
 
+It also binds `prefix + C-n` to a notes popup, and that one is *live* rather
+than commented: the `.`-means-cd problem does not apply when you came to open a
+file, and a popup gives your editor a window of its own. tmux has to know where
+the notes are, though — it inherits the environment the server started with, so
+add `set-environment -g NOTES_DIR ~/notes` if yours predates the variable. The
+popup only browses; creating a note from what you have typed needs a command
+line, which a popup does not have.
+
+## Notes
+
+`C-n` is one key with two jobs, and which one you get depends on whether you
+have typed anything:
+
+```
+❯ <C-n>                 browse $NOTES_DIR with ff-nav
+❯ meeting with sam<C-n> create 2026-12-19-2203-meeting-with-sam.md and edit it
+```
+
+The typed line becomes both the title inside the file and the slug in its name
+(lowercased, punctuation collapsed to `-`, cut at 40 characters). It is taken
+off the command line on the way — it was a title, not a command.
+
+| Variable | Meaning |
+|---|---|
+| `NOTES_DIR` | where notes live. Default `~/notes`, created on demand |
+| `NOTES_TEMPLATE` | a file to copy new notes from, with `{{title}}`, `{{date}}` and `{{time}}` substituted. Without it a new note is a single `# <title>` heading |
+
+The editor is resolved exactly as `ff-nav` resolves it — `$FF_NAV_EDITOR`,
+`$VISUAL`, `$EDITOR`, then the first of `nvim`, `vim`, `vi`, `nano` on `PATH` —
+so a note opens in the same program a file picked from `C-f` does.
+
+Names are minute-granular, so the same title in the same minute lands on the
+same file. That reopens it rather than clobbering it or inventing a suffix —
+pressing `C-n` twice on the same thought is not a request for two notes.
+
+Each file also defines `ff-note` as a plain command, so the same thing works
+without the keypress and from scripts:
+
+```sh
+ff-note design review          # -> $NOTES_DIR/2026-12-19-2203-design-review.md
+ff-note                        # -> $NOTES_DIR/2026-12-19-2203.md
+```
+
 ## Default keys you are displacing
 
 | Key | Was | Now |
 |---|---|---|
 | `C-f` | `forward-char` (zsh, bash, fish), `history-hint-complete` (nushell) | `ff-nav` |
 | `C-r` | `reverse-search-history` (zsh, bash), history search (fish), history menu (nushell) | `ff` over history |
+| `C-n` | `down-line-or-history` (zsh), `next-history` (bash), `down-or-search` (fish), `menu-down` (nushell) | notes |
 
 Each file says so in its header and keeps the `bind`/`bindkey` lines together at
 the bottom, so moving a key is a one-line edit. `C-o` and `M-f` are both free in
 a default install if you want `forward-char` back.
+
+`C-n` is the one to think about before sourcing: it is also the key that walks
+menu selections and autosuggestions, so if you pick through completions with it,
+rebind the notes widget rather than live with the loss.
 
 ## ff in your own scripts
 
