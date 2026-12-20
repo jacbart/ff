@@ -462,3 +462,155 @@ async fn test_ingest_more_than_1000_items_in_batches() {
     finder.set_query("file3_".to_string()).await;
     assert_eq!(finder.get_filtered_items().len(), 1_000);
 }
+
+// === Lean-mode equivalence ===
+//
+// The TUI runs on a lean finder (deferred refilter, partial sort, lazy
+// positions). These tests pin that every observable it exposes matches the
+// eager pipeline exactly, across extensions (narrowed rescan), backspaces
+// (cache hits), unrelated edits (full rescan) and an empty query.
+
+fn mixed_corpus(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| match i % 5 {
+            0 => format!("src/module_{}/file_{i}.rs", i % 23),
+            1 => format!("docs/Guide{}~{i}.md", i % 7),
+            2 => format!("Test File {i}"),
+            3 => String::new(), // empty items are filtered out
+            _ => format!("x{i}y aba abab {}", i % 13),
+        })
+        .collect()
+}
+
+/// Positions normalized so that "no positions" and "empty positions" compare
+/// equal: an eager empty query stores empty vectors, a lean one stores nothing.
+fn positions_of(finder: &FuzzyFinder, i: usize) -> (Vec<usize>, i32) {
+    finder
+        .get_match_positions(i)
+        .map(|m| (m.positions.clone(), m.score))
+        .unwrap_or_default()
+}
+
+async fn assert_lean_matches_eager(lean: &mut FuzzyFinder, eager: &FuzzyFinder, context: &str) {
+    lean.ensure_filtered().await;
+    lean.prepare_view(0..lean.filtered_len());
+    let expected = eager.get_filtered_items();
+    assert_eq!(
+        lean.filtered_len(),
+        expected.len(),
+        "{context}: match count"
+    );
+    for (i, expected_item) in expected.iter().enumerate() {
+        assert_eq!(
+            lean.filtered_item(i),
+            Some(expected_item.as_str()),
+            "{context}: item at row {i}"
+        );
+        assert_eq!(
+            lean.get_original_index(i),
+            eager.get_original_index(i),
+            "{context}: original index at row {i}"
+        );
+        assert_eq!(
+            positions_of(lean, i),
+            positions_of(eager, i),
+            "{context}: positions at row {i}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lean_matches_eager_across_a_typing_session() {
+    let items = mixed_corpus(3000);
+    let mut eager = FuzzyFinder::with_items_async(items.clone(), false).await;
+    let mut lean = FuzzyFinder::new_lean(false);
+    lean.add_items(items).await;
+
+    let session = [
+        "a",
+        "ab",
+        "aba",  // extensions: narrowed rescans
+        "ab",   // backspace: cache hit
+        "file", // unrelated edit: full rescan
+        "file_1",
+        "module_3/file",
+        "",       // clear
+        "tESt f", // case-insensitive, substring tier
+        "zzz_no_match",
+        "ab",
+    ];
+    for q in session {
+        eager.set_query(q.to_string()).await;
+        lean.set_query(q.to_string()).await;
+        assert_lean_matches_eager(&mut lean, &eager, &format!("query {q:?}")).await;
+    }
+}
+
+#[tokio::test]
+async fn partial_sort_prefix_equals_full_sort_prefix() {
+    let items = mixed_corpus(5000);
+
+    // Window-sized view, as the TUI asks for it.
+    let mut windowed = FuzzyFinder::new_lean(false);
+    windowed.add_items(items.clone()).await;
+    windowed.set_query("a".to_string()).await;
+    windowed.ensure_filtered().await;
+    windowed.prepare_view(0..40);
+
+    // Same query, fully sorted.
+    let mut full = FuzzyFinder::new_lean(false);
+    full.add_items(items).await;
+    full.set_query("a".to_string()).await;
+    full.ensure_filtered().await;
+    full.prepare_view(0..full.filtered_len());
+
+    assert!(
+        windowed.filtered_len() > 40,
+        "query must overflow the window"
+    );
+    for i in 0..40 {
+        assert_eq!(
+            windowed.filtered_item(i),
+            full.filtered_item(i),
+            "row {i} of the partial sort differs from the full sort"
+        );
+    }
+}
+
+#[tokio::test]
+async fn incremental_ingest_equals_from_scratch_refilter() {
+    let items = mixed_corpus(4000);
+
+    // Items arrive in batches while a query is live, as in the TUI.
+    let mut streamed = FuzzyFinder::new_lean(false);
+    streamed.set_query("ab".to_string()).await;
+    streamed.ensure_filtered().await;
+    for chunk in items.chunks(333) {
+        streamed.add_items(chunk.to_vec()).await;
+    }
+
+    // Reference: everything ingested first, then filtered once.
+    let mut eager = FuzzyFinder::with_items_async(items, false).await;
+    eager.set_query("ab".to_string()).await;
+
+    assert_lean_matches_eager(&mut streamed, &eager, "streamed ingest").await;
+}
+
+#[tokio::test]
+async fn incremental_ingest_with_empty_query_appends() {
+    let mut lean = FuzzyFinder::new_lean(false);
+    for chunk in mixed_corpus(2000).chunks(100) {
+        lean.add_items(chunk.to_vec()).await;
+    }
+    lean.ensure_filtered().await;
+    lean.prepare_view(0..lean.filtered_len());
+
+    let eager = FuzzyFinder::with_items_async(mixed_corpus(2000), false).await;
+    assert_eq!(lean.filtered_len(), eager.get_filtered_items().len());
+    for i in 0..lean.filtered_len() {
+        assert_eq!(
+            lean.filtered_item(i),
+            Some(eager.get_filtered_items()[i].as_str())
+        );
+    }
+}

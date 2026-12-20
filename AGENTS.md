@@ -60,15 +60,20 @@ history. Re-record only when the behaviour a tape shows actually changes.
 
 1. **Results on stdout, UI on stderr.** The TUI must never write to stdout;
    `ff | next` has to stay clean.
-2. **Respect the compiled-size budget.** `bin/ff` is held under 1 MiB and has
-   very little headroom left — check with `./scripts/check-size.sh` after any
-   dependency or codegen change, and measure before and after. Cargo features
+2. **Respect the compiled-size budget.** `bin/ff` is held under 1 MiB — check
+   with `./scripts/check-size.sh` after any dependency or codegen change, and
+   measure before and after. Cargo features
    are per-package, not per-binary, so a crate added for `ff-nav` is linked into
    `bin/ff` too. See [`ARCHITECTURE.md` §7](docs/ARCHITECTURE.md#7-size-budget).
-3. **Selection is keyed by original index.** `filtered_indices` maps display
-   order back to source order. Never key selection on display position.
-4. **`filtered_items`, `filtered_indices`, `match_positions` stay in lockstep.**
-   They are parallel vectors; update all three together.
+3. **Selection is keyed by original index.** `ScoredMatch::idx` in
+   `FuzzyFinder::results` maps display order back to source order. Never key
+   selection (or anything durable) on display position.
+4. **The finder's result state has invariants — keep them.** `results` is the
+   single source of display order; `positions` is keyed by *original* index so
+   sorting never moves it; `filtered_items` exists only in eager mode and must
+   be rebuilt whenever `results` changes; in lean mode, order is final only up
+   to `sorted_len`, so reads of a row go through `prepare_view`/`ensure_filtered`
+   first. See [`ARCHITECTURE.md` §6](docs/ARCHITECTURE.md#6-performance-characteristics).
 5. **Restore terminal state on every exit path** (alternate screen, inline rows,
    cursor, raw mode).
 6. **One event loop.** `src/tui/ui.rs::run_event_loop` is the only interactive

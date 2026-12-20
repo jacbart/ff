@@ -177,12 +177,17 @@ Lifetime rules:
 ```rust
 stream: ItemStream,
 query: String,
-filtered_items: Vec<String>,      // display order
-filtered_indices: Vec<usize>,     // display position → original index
-match_positions: Vec<MatchPositions>, // highlight spans, parallel to filtered_items
+results: Vec<ScoredMatch>,        // display order: { idx, tier, score }, Copy
+sorted_len: usize,                // results[..sorted_len] is in final order
+positions: HashMap<usize, MatchPositions>, // highlight spans, keyed by ORIGINAL index
+results_query_lower: String,      // the query `results` were computed for
+filtered_items: Vec<String>,      // eager mode only, parallel to results
 selected_items: HashSet<usize>,   // keyed by ORIGINAL index
-cursor_position: usize,           // index into filtered_items
-query_cache: HashMap<String, CachedQuery>, // indices + matches, bounded to 16 queries
+cursor_position: usize,           // index into results
+query_cache: HashMap<String, CachedQuery>, // results + sorted_len + positions, 16 queries
+eager: bool,                      // new() = eager, new_lean() = the TUI's mode
+query_dirty: bool,                // lean: a set_query awaiting ensure_filtered
+scratch: PositionScratch,         // reused fuzzy-DP buffers
 ```
 
 `ItemStream` holds the raw items plus their precomputed `PreparedItem` search
@@ -190,7 +195,7 @@ keys (`clean`, `lower`), updated together in `add_items` only.
 
 Invariants to preserve:
 
-1. **Selection is keyed by original index.** `filtered_indices` maps a visual row
+1. **Selection is keyed by original index.** `ScoredMatch::idx` maps a visual row
    back to its source row; re-filtering must never invalidate a selection.
 2. **Results go to stdout, UI goes to stderr.** The TUI writes only to stderr so
    `ff | next-command` stays clean.
@@ -202,8 +207,11 @@ Invariants to preserve:
    selected" as "the user cancelled" and match fzf's exit code.
 5. **The query cache is invalidated** on every `add_items`; it is keyed by the
    exact query string.
-6. **`filtered_items`, `filtered_indices`, and `match_positions` are parallel and
-   equal-length.** Any code path that changes one must change all three.
+6. **`results` is the single source of display order.** `positions` is keyed by
+   original index precisely so sorting never has to move it; eager mode's
+   `filtered_items` is parallel to `results` and must be rebuilt whenever
+   `results` changes. In lean mode the order is final only up to `sorted_len` —
+   anything that reads a row goes through `ensure_filtered`/`prepare_view` first.
 7. **Terminal state is restored** regardless of how the loop ends.
 
 Scoring ranks by tier first, then score, then original index:
@@ -301,40 +309,56 @@ only matters to consumers who opt out with `default-features = false`.
 
 ## 6. Performance characteristics
 
-The hot path is `FuzzyFinder::update_filter`, executed on every keystroke:
+The finder runs in one of two modes. *Eager* (`FuzzyFinder::new`) is the
+compatibility pipeline: every refilter scores the whole corpus, sorts fully,
+computes highlight positions for every match, and clones the matched items for
+`get_filtered_items() -> &[String]`. *Lean* (`FuzzyFinder::new_lean`, what the
+TUI uses) defers everything deferrable. The per-frame hot path is:
 
 ```
-FuzzyFinder::update_filter
-  └─ stream.prepared()            // &[PreparedItem], no copying
-      └─ scoring::score_prepared
-           ├─ cheap subsequence reject (no allocation) for non-matching items
-           ├─ query lowered + collected to chars once per keystroke
-           └─ score_with_query_chars over precomputed clean/lower keys
-      └─ clone only the matched items into filtered_items (display needs owned strings)
-      └─ cache indices + match data, bounded to 16 queries
+set_query                       // marks the query dirty, nothing else
+ensure_filtered                 // once per frame, even for a pasted burst
+  └─ update_filter
+       ├─ query extends the previous one?  rescore only `results`
+       │    (subsequence matching is monotone: whatever matches "ab" matched "a")
+       ├─ otherwise scan stream.prepared() with scoring::score_one
+       │    ├─ cheap subsequence reject (no allocation) for non-matching items
+       │    └─ fuzzy-tier DP runs in reused PositionScratch buffers
+       └─ results: Vec<ScoredMatch> — Copy records, unsorted, no clones
+prepare_view(visible_rows)      // before drawing
+  ├─ ensure_sorted_to(end): select_nth + sort of the window, not the tail
+  └─ positions_one for drawn rows only, memoized by original index
 ```
 
 What each item costs:
 
 - **On arrival** (`ItemStream::add_items`): one ANSI strip and one lowercase,
-  stored alongside the raw item. `items` and `prepared` are updated in exactly
-  one function, so they cannot drift.
-- **On every keystroke**: a slice scan with no per-item allocation. Items that
-  fail the subsequence check exit before any `Vec<char>` is built.
+  stored alongside the raw item. With a live query, `FuzzyFinder::add_items`
+  scores only the new batch and merges two sorted runs of `Copy` records —
+  streaming N items in B batches no longer costs B full rescans.
+- **On every keystroke**: a slice scan (narrowed to the previous result set
+  when the query extends it) with no per-item allocation. Items that fail the
+  subsequence check exit before any buffer is touched; matching items reuse
+  the scratch buffers instead of allocating.
 
 Measured on a 100k-item corpus (`cargo test --release --test bench_filter --
---ignored --nocapture`, aarch64-darwin): per-keystroke mean dropped from
-**~34 ms** (2026-11 pre-refactor) to **~8.5 ms**, worst case 52 ms → 26 ms; at
-10k items 3.3 ms → 0.8 ms.
+--ignored --nocapture`, x86_64-linux, 2026-12): the lean/TUI path's
+per-keystroke mean is **~2.9 ms** against the eager pipeline's ~15.5 ms on the
+same machine (worst case 17 ms vs 50 ms); at 10k items, 0.26 ms vs 1.4 ms.
+Streaming 100k items through 100 batches under a live query costs ~45 ms total.
+`tests/fuzzy_integration_tests.rs` pins lean ≡ eager for items, order, indices
+and positions across extensions, backspaces, edits and ingestion.
 
 Remaining costs, in order:
 
-1. Building `filtered_items` still clones one `String` per match, because the
-   public API returns `&[String]`. Changing that to an index-based accessor (or
-   `Arc<str>`) would remove the clones but is a breaking API change.
-2. The DP in `find_optimal_positions` allocates per matching item; it runs only
-   for items that pass the cheap reject.
-3. Sorting is `O(m log m)` per keystroke over the matches.
+1. The first keystroke of a query is always a full scan, and a one-character
+   query sorts a huge match set — `ensure_sorted_to` bounds the sort to the
+   window, but `select_nth` still touches every match once.
+2. The DP is O(m·k²) in query length × occurrences per char; degenerate inputs
+   (very long lines of repeated characters) are slow per item. The ascending
+   `break` prunes the invalid half of the transitions.
+3. Eager mode keeps the old costs by design; embedders who care switch to
+   `new_lean` + `filtered_len`/`filtered_item`/`prepare_view`.
 
 Item ingestion itself is O(1) per item and never blocks: `ItemStream` is a
 plain `Vec<String>`. (It used to mirror every item into an `mpsc` channel that
@@ -388,10 +412,9 @@ XML or TOML crate.
 | Item | Impact |
 |---|---|
 | `controls::handle_key_event` is superseded by `events::handle_async_key_event` | Dead production code kept alive by its own tests. |
-| `get_filtered_items() -> &[String]` forces a `String` clone per match per keystroke | Removing it needs an index-based or `Arc<str>` API (breaking). |
+| `get_filtered_items() -> &[String]` forces a `String` clone per match per refilter | Eager mode only; the TUI runs lean (`new_lean` + `filtered_item`), which never clones. The eager contract is kept for embedders. |
 | `PreparedItem` duplicates each item as `clean` + `lower` | Roughly 2× memory per item; see §6. |
 | Inline mode blocks on a cursor-position (DSR) query | A terminal that never answers makes `--height` hang. |
-| Terminal width for the *layout math* is read once before the loop, not per frame | `ScreenBuffer` is resized from a fresh `size()` on every redraw, but `left_width`/`right_width` keep the pre-loop value, so resizing mid-session leaves the preview split and the item pane's right edge at the old width until the finder is re-run. Most visible with `ff-nav`'s trailing column, which then renders past the new edge. |
 
 ---
 

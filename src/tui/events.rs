@@ -30,14 +30,12 @@ pub async fn handle_async_key_event(
                 return Action::Continue;
             }
             KeyCode::Enter => {
+                fuzzy_finder.ensure_filtered().await;
                 let selected = fuzzy_finder.get_selected_items();
                 if !selected.is_empty() {
                     return Action::Select(selected);
-                } else if !fuzzy_finder.get_filtered_items().is_empty() {
-                    let cursor_pos = fuzzy_finder.get_cursor_position();
-                    let current_item = &fuzzy_finder.get_filtered_items()[cursor_pos];
-                    let current_idx = fuzzy_finder.get_original_index(cursor_pos).unwrap();
-                    return Action::Select(vec![(current_idx, current_item.clone())]);
+                } else if let Some((idx, item)) = current_selection(fuzzy_finder) {
+                    return Action::Select(vec![(idx, item)]);
                 }
                 return Action::Continue;
             }
@@ -52,6 +50,7 @@ pub async fn handle_async_key_event(
             if (c == 'q' || c == 'c') && key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 Action::Exit
             } else if c == ' ' && fuzzy_finder.is_multi_select() {
+                fuzzy_finder.ensure_filtered().await;
                 fuzzy_finder.toggle_selection();
                 Action::Continue
             } else if c == 'p' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
@@ -85,10 +84,12 @@ pub async fn handle_async_key_event(
             Action::Continue
         }
         KeyCode::Up => {
+            fuzzy_finder.ensure_filtered().await;
             fuzzy_finder.move_cursor(-1);
             Action::Continue
         }
         KeyCode::Down => {
+            fuzzy_finder.ensure_filtered().await;
             fuzzy_finder.move_cursor(1);
             Action::Continue
         }
@@ -106,6 +107,7 @@ pub async fn handle_async_key_event(
         }
         KeyCode::Tab => {
             if fuzzy_finder.is_multi_select() {
+                fuzzy_finder.ensure_filtered().await;
                 fuzzy_finder.toggle_selection();
                 // Move to next item without wrapping (stop at bottom)
                 fuzzy_finder.move_cursor_clamped(1);
@@ -113,25 +115,14 @@ pub async fn handle_async_key_event(
             Action::Continue
         }
         KeyCode::Enter => {
+            fuzzy_finder.ensure_filtered().await;
             let selected = fuzzy_finder.get_selected_items();
             if !selected.is_empty() {
                 Action::Select(selected)
-            } else if !fuzzy_finder.is_multi_select()
-                && !fuzzy_finder.get_filtered_items().is_empty()
-            {
-                // In single select mode, select the current item if no items are selected
-                let cursor_pos = fuzzy_finder.get_cursor_position();
-                let current_item = &fuzzy_finder.get_filtered_items()[cursor_pos];
-                let current_idx = fuzzy_finder.get_original_index(cursor_pos).unwrap();
-                Action::Select(vec![(current_idx, current_item.clone())])
-            } else if fuzzy_finder.is_multi_select()
-                && !fuzzy_finder.get_filtered_items().is_empty()
-            {
-                // In multi-select mode, if no items are selected, select the current item
-                let cursor_pos = fuzzy_finder.get_cursor_position();
-                let current_item = &fuzzy_finder.get_filtered_items()[cursor_pos];
-                let current_idx = fuzzy_finder.get_original_index(cursor_pos).unwrap();
-                Action::Select(vec![(current_idx, current_item.clone())])
+            } else if let Some((idx, item)) = current_selection(fuzzy_finder) {
+                // No explicit selection in either mode: take the item under
+                // the cursor.
+                Action::Select(vec![(idx, item)])
             } else {
                 Action::Continue
             }
@@ -147,6 +138,14 @@ pub async fn handle_async_key_event(
         }
         _ => Action::Continue,
     }
+}
+
+/// The item under the cursor, as `(original_index, item)`.
+fn current_selection(fuzzy_finder: &FuzzyFinder) -> Option<(usize, String)> {
+    let cursor_pos = fuzzy_finder.get_cursor_position();
+    let item = fuzzy_finder.filtered_item(cursor_pos)?;
+    let idx = fuzzy_finder.get_original_index(cursor_pos)?;
+    Some((idx, item.to_string()))
 }
 
 /// Helper for Ctrl+U/D scroll amount in preview pane

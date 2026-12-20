@@ -77,6 +77,66 @@ impl PreparedItem {
     }
 }
 
+/// The sortable part of a match: tier and score, without the positions.
+///
+/// The filter path ranks on this alone; highlight positions are derived later,
+/// and only for the rows that are actually drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ItemScore {
+    pub(crate) tier: MatchTier,
+    pub(crate) score: i32,
+}
+
+/// A query prepared once per keystroke: lowercased, characters collected.
+pub(crate) struct QueryContext {
+    pub(crate) lower: String,
+    chars: Vec<char>,
+}
+
+impl QueryContext {
+    pub(crate) fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let chars = lower.chars().collect();
+        Self { lower, chars }
+    }
+}
+
+/// Scratch buffers for the fuzzy DP, reused across items in a scoring pass.
+///
+/// One matching item used to allocate roughly three vectors per query
+/// character; these buffers are cleared between items but never freed, so a
+/// full-corpus rescan allocates only when an item outgrows every item before
+/// it.
+#[derive(Default)]
+pub(crate) struct PositionScratch {
+    item_chars: Vec<char>,
+    original_chars: Vec<char>,
+    /// Candidate item positions for every query char, flattened; `offsets`
+    /// holds the per-char slice bounds (`offsets.len() == m + 1`).
+    positions_flat: Vec<usize>,
+    offsets: Vec<usize>,
+    dp: Vec<i32>,
+    new_dp: Vec<i32>,
+    /// Backtracking links, parallel to `positions_flat`.
+    prev_flat: Vec<usize>,
+    /// The optimal positions chosen by the last fuzzy-tier scoring.
+    selected: Vec<usize>,
+}
+
+/// Where a match's highlight positions come from, without materializing them.
+enum PositionShape {
+    /// No positions (empty query).
+    Empty,
+    /// Every character of the item (exact match).
+    WholeItem,
+    /// The first `query_chars.len()` characters (prefix match).
+    QueryPrefix,
+    /// `query_chars.len()` characters starting at this char index (substring).
+    SubstringAt(usize),
+    /// The DP left its chosen positions in `scratch.selected` (fuzzy).
+    Selected,
+}
+
 /// Check if a character is a word boundary indicator
 #[inline]
 fn is_boundary_char(c: char) -> bool {
@@ -131,14 +191,70 @@ fn score_with_query_chars(
     query: &str,
     query_chars: &[char],
 ) -> Option<MatchResult> {
+    let mut scratch = PositionScratch::default();
+    score_item_with_positions(item_lower, item_original, query, query_chars, &mut scratch)
+}
+
+/// Score one item and materialize its highlight positions.
+fn score_item_with_positions(
+    item_lower: &str,
+    item_original: &str,
+    query_lower: &str,
+    query_chars: &[char],
+    scratch: &mut PositionScratch,
+) -> Option<MatchResult> {
+    let (score, shape) = score_item(item_lower, item_original, query_lower, query_chars, scratch)?;
+    let positions = materialize_positions(&shape, item_lower, query_chars.len(), scratch);
+    Some(MatchResult {
+        score: score.score,
+        positions,
+        tier: score.tier,
+    })
+}
+
+/// Score one prepared item against a prepared query, allocation-free.
+pub(crate) fn score_one(
+    prep: &PreparedItem,
+    ctx: &QueryContext,
+    scratch: &mut PositionScratch,
+) -> Option<ItemScore> {
+    score_item(&prep.lower, &prep.clean, &ctx.lower, &ctx.chars, scratch).map(|(score, _)| score)
+}
+
+/// Score one prepared item and materialize its highlight positions.
+///
+/// Used to derive positions lazily, for the rows that are actually drawn; the
+/// score is identical to what `score_one` returned for the same query.
+pub(crate) fn positions_one(
+    prep: &PreparedItem,
+    ctx: &QueryContext,
+    scratch: &mut PositionScratch,
+) -> Option<MatchResult> {
+    score_item_with_positions(&prep.lower, &prep.clean, &ctx.lower, &ctx.chars, scratch)
+}
+
+/// The tier cascade: exact, prefix, substring, then the fuzzy DP.
+///
+/// Returns the sortable score and where the highlight positions would come
+/// from, without building them. A fuzzy-tier result leaves its chosen
+/// positions in `scratch.selected` (valid until the next fuzzy-tier call).
+fn score_item(
+    item_lower: &str,
+    item_original: &str,
+    query: &str,
+    query_chars: &[char],
+    scratch: &mut PositionScratch,
+) -> Option<(ItemScore, PositionShape)> {
     let item = item_lower;
     // Empty query matches everything with score 0
     if query.is_empty() {
-        return Some(MatchResult {
-            score: 0,
-            positions: Vec::new(),
-            tier: MatchTier::Fuzzy,
-        });
+        return Some((
+            ItemScore {
+                tier: MatchTier::Fuzzy,
+                score: 0,
+            },
+            PositionShape::Empty,
+        ));
     }
 
     // Empty item can't match non-empty query
@@ -148,47 +264,48 @@ fn score_with_query_chars(
 
     // Fast path: exact match
     if item == query {
-        let positions: Vec<usize> = (0..item.chars().count()).collect();
-        return Some(MatchResult {
-            score: scores::EXACT,
-            positions,
-            tier: MatchTier::Exact,
-        });
+        return Some((
+            ItemScore {
+                tier: MatchTier::Exact,
+                score: scores::EXACT,
+            },
+            PositionShape::WholeItem,
+        ));
     }
 
     // Fast path: prefix match
     if item.starts_with(query) {
-        let positions: Vec<usize> = (0..query.chars().count()).collect();
         let score =
             (scores::PREFIX + (query.len() as i32 * scores::CONSECUTIVE)).min(scores::EXACT - 1);
-        return Some(MatchResult {
-            score,
-            positions,
-            tier: MatchTier::Prefix,
-        });
+        return Some((
+            ItemScore {
+                tier: MatchTier::Prefix,
+                score,
+            },
+            PositionShape::QueryPrefix,
+        ));
     }
 
     // Fast path: check if item contains query as substring
     if let Some(start_idx) = item.find(query) {
-        // Substring match - calculate byte offset to char index
         let char_start = item[..start_idx].chars().count();
-        let positions: Vec<usize> = (char_start..char_start + query.chars().count()).collect();
-
         // Score based on position (earlier is better)
         let position_bonus = ((item.len() - start_idx) as i32 * 2).min(100);
         let score =
             (scores::PREFIX / 2 + (query.len() as i32 * scores::CONSECUTIVE) + position_bonus)
                 .min(scores::PREFIX - 1);
-
-        return Some(MatchResult {
-            score,
-            positions,
-            tier: MatchTier::Substring,
-        });
+        return Some((
+            ItemScore {
+                tier: MatchTier::Substring,
+                score,
+            },
+            PositionShape::SubstringAt(char_start),
+        ));
     }
 
     // Cheap rejection: every query character must appear in the item, in order.
-    // This runs before any allocation, and most items reach it only to fail.
+    // This runs before any buffer is touched, and most items reach it only to
+    // fail.
     let mut matched = 0;
     for ch in item.chars() {
         if ch == query_chars[matched] {
@@ -202,129 +319,136 @@ fn score_with_query_chars(
         return None;
     }
 
-    // Full fuzzy matching with optimal position finding
-    let item_chars: Vec<char> = item.chars().collect();
+    // Full fuzzy matching with optimal position finding, in reused buffers.
+    scratch.item_chars.clear();
+    scratch.item_chars.extend(item.chars());
 
     // Boundary detection needs the original casing, but lowercase items (most
-    // paths) are already the same, so avoid the second allocation for them.
-    let original_chars_storage;
-    let original_chars: &[char] = if item_original == item_lower {
-        &item_chars
+    // paths) are already the same, so skip the second buffer fill for them.
+    let needs_original = item_original != item_lower;
+    if needs_original {
+        scratch.original_chars.clear();
+        scratch.original_chars.extend(item_original.chars());
+    }
+
+    find_optimal_positions_into(scratch, query_chars)?;
+
+    let original_chars: &[char] = if needs_original {
+        &scratch.original_chars
     } else {
-        original_chars_storage = item_original.chars().collect::<Vec<char>>();
-        &original_chars_storage
+        &scratch.item_chars
     };
+    let score = calculate_score_for_positions(
+        &scratch.selected,
+        &scratch.item_chars,
+        original_chars,
+        query_chars,
+    );
 
-    // Find optimal match positions using DP
-    let positions = find_optimal_positions(&item_chars, query_chars)?;
+    Some((
+        ItemScore {
+            tier: MatchTier::Fuzzy,
+            score: score.min(scores::PREFIX / 2 - 1),
+        },
+        PositionShape::Selected,
+    ))
+}
 
-    // Calculate score based on the optimal positions
-    let score = calculate_score_for_positions(&positions, &item_chars, original_chars, query_chars);
-
-    Some(MatchResult {
-        score: score.min(scores::PREFIX / 2 - 1),
-        positions,
-        tier: MatchTier::Fuzzy,
-    })
+/// Build the highlight positions a `PositionShape` describes.
+fn materialize_positions(
+    shape: &PositionShape,
+    item_lower: &str,
+    query_len: usize,
+    scratch: &PositionScratch,
+) -> Vec<usize> {
+    match shape {
+        PositionShape::Empty => Vec::new(),
+        PositionShape::WholeItem => (0..item_lower.chars().count()).collect(),
+        PositionShape::QueryPrefix => (0..query_len).collect(),
+        PositionShape::SubstringAt(start) => (*start..start + query_len).collect(),
+        PositionShape::Selected => scratch.selected.clone(),
+    }
 }
 
 /// Find optimal match positions that maximize consecutive runs.
-/// Uses dynamic programming to find the best positions for each query character.
-fn find_optimal_positions(item_chars: &[char], query_chars: &[char]) -> Option<Vec<usize>> {
-    let n = item_chars.len();
+///
+/// The same DP as before the scratch refactor — transition order and
+/// tie-breaking are preserved so the chosen positions are identical — but all
+/// state lives in `scratch`, so scoring a matching item allocates nothing once
+/// the buffers have grown. Reads `scratch.item_chars`; leaves the result in
+/// `scratch.selected`.
+fn find_optimal_positions_into(s: &mut PositionScratch, query_chars: &[char]) -> Option<()> {
+    let n = s.item_chars.len();
     let m = query_chars.len();
 
+    s.selected.clear();
     if m == 0 {
-        return Some(Vec::new());
+        return Some(());
     }
     if n < m {
         return None;
     }
 
-    // For each query character, find all positions where it matches in the item
-    let mut match_positions: Vec<Vec<usize>> = Vec::with_capacity(m);
+    // For each query character, the item positions where it occurs, flattened
+    // into one buffer with `offsets` marking the per-char slices. Positions
+    // are ascending within each slice by construction.
+    s.positions_flat.clear();
+    s.offsets.clear();
+    s.offsets.push(0);
     for &qc in query_chars {
-        let positions: Vec<usize> = item_chars
-            .iter()
-            .enumerate()
-            .filter(|&(_, &ic)| ic == qc)
-            .map(|(i, _)| i)
-            .collect();
-
-        if positions.is_empty() {
+        let before = s.positions_flat.len();
+        for (i, &ic) in s.item_chars.iter().enumerate() {
+            if ic == qc {
+                s.positions_flat.push(i);
+            }
+        }
+        if s.positions_flat.len() == before {
             return None; // Query char not found, no match possible
         }
-        match_positions.push(positions);
+        s.offsets.push(s.positions_flat.len());
     }
-
-    // DP to find best positions
-    // dp[i][j] = best score achievable for query[0..=i] ending at position match_positions[i][j]
-    // We also track the previous position index to reconstruct the path
-
-    // For efficiency, we'll use a simpler greedy-with-lookahead approach:
-    // For each query char, pick the position that gives the best consecutive bonus
-    // considering the previous selected position
-
-    let mut selected_positions = Vec::with_capacity(m);
-
-    // For first query character, prefer earlier positions (but consider future consecutive potential)
-    // Use DP approach: for each query char position, compute best score considering all options
-
-    // dp[j] = (best_score, best_position) for query char i at match_positions[i][j]
-    // We'll iterate through query chars and update
-
-    // Initialize: for first query char, score based on position
-    let first_positions = &match_positions[0];
 
     if m == 1 {
-        // Single character query - just pick the best position (earliest, prefer boundary)
-        let best_pos = *first_positions.first().unwrap();
-        return Some(vec![best_pos]);
+        // Single character query - just pick the earliest position
+        s.selected.push(s.positions_flat[0]);
+        return Some(());
     }
 
-    // Use DP: dp[i] = (max_score_to_reach_here, prev_position_index_in_prev_query_char_matches)
-    // But for simplicity and performance, use a greedy approach with consecutive lookahead
+    // dp[j] = best score for the current query char ending at its j-th
+    // candidate position; prev_flat links each candidate back to the previous
+    // char's candidate that produced it.
+    s.dp.clear();
+    for &pos in &s.positions_flat[s.offsets[0]..s.offsets[1]] {
+        let mut sc = scores::MATCH + scores::FIRST_CHAR;
+        if pos == 0 {
+            sc += scores::BOUNDARY;
+        }
+        // Position bonus (earlier is better)
+        sc += (n as i32 - pos as i32).min(20);
+        s.dp.push(sc);
+    }
 
-    // Actually, let's use a proper DP for correctness:
-    // State: dp[query_idx][pos_idx] = best score to match query[0..=query_idx] ending at match_positions[query_idx][pos_idx]
-    // Transition: dp[i][j] = max over all k where match_positions[i-1][k] < match_positions[i][j] of:
-    //             dp[i-1][k] + bonus(match_positions[i-1][k], match_positions[i][j])
-
-    // This is O(m * k^2) where k is avg positions per char, which is fine for typical inputs
-
-    // dp[j] represents the best score ending at match_positions[current_query_idx][j]
-    // prev[j] represents the index in the previous query char's positions that led to this best score
-
-    let mut dp: Vec<i32> = first_positions
-        .iter()
-        .map(|&pos| {
-            // Score for first character at this position
-            let mut s = scores::MATCH + scores::FIRST_CHAR;
-            if pos == 0 {
-                s += scores::BOUNDARY;
-            }
-            // Position bonus (earlier is better)
-            s += (item_chars.len() as i32 - pos as i32).min(20);
-            s
-        })
-        .collect();
-
-    let mut prev_indices: Vec<Vec<usize>> = vec![vec![usize::MAX; first_positions.len()]];
+    s.prev_flat.clear();
+    s.prev_flat.resize(s.positions_flat.len(), usize::MAX);
 
     for qi in 1..m {
-        let curr_positions = &match_positions[qi];
-        let prev_positions = &match_positions[qi - 1];
+        let (curr_start, curr_end) = (s.offsets[qi], s.offsets[qi + 1]);
+        let (prev_start, prev_end) = (s.offsets[qi - 1], s.offsets[qi]);
 
-        let mut new_dp = vec![i32::MIN; curr_positions.len()];
-        let mut new_prev = vec![usize::MAX; curr_positions.len()];
+        s.new_dp.clear();
+        s.new_dp.resize(curr_end - curr_start, i32::MIN);
 
-        for (cj, &curr_pos) in curr_positions.iter().enumerate() {
-            for (pj, &prev_pos) in prev_positions.iter().enumerate() {
+        for cj in 0..(curr_end - curr_start) {
+            let curr_pos = s.positions_flat[curr_start + cj];
+            for pj in 0..(prev_end - prev_start) {
+                let prev_pos = s.positions_flat[prev_start + pj];
                 if prev_pos >= curr_pos {
-                    continue; // Positions must be strictly increasing
+                    // Positions must be strictly increasing, and the slice is
+                    // ascending: nothing further back can qualify either.
+                    break;
                 }
 
-                let prev_score = dp[pj];
+                let prev_score = s.dp[pj];
                 if prev_score == i32::MIN {
                     continue;
                 }
@@ -343,51 +467,46 @@ fn find_optimal_positions(item_chars: &[char], query_chars: &[char]) -> Option<V
                 }
 
                 // Position bonus
-                trans_score += (item_chars.len() as i32 - curr_pos as i32).min(20);
+                trans_score += (n as i32 - curr_pos as i32).min(20);
 
                 let total = prev_score + trans_score;
-                if total > new_dp[cj] {
-                    new_dp[cj] = total;
-                    new_prev[cj] = pj;
+                if total > s.new_dp[cj] {
+                    s.new_dp[cj] = total;
+                    s.prev_flat[curr_start + cj] = pj;
                 }
             }
         }
 
-        dp = new_dp;
-        prev_indices.push(new_prev);
+        std::mem::swap(&mut s.dp, &mut s.new_dp);
     }
 
     // Find the best ending position
-    let last_positions = &match_positions[m - 1];
     let mut best_score = i32::MIN;
     let mut best_idx = 0;
-
-    for (j, &score) in dp.iter().enumerate() {
+    for (j, &score) in s.dp.iter().enumerate() {
         if score > best_score {
             best_score = score;
             best_idx = j;
         }
     }
-
     if best_score == i32::MIN {
         return None; // No valid path found
     }
 
     // Reconstruct the path
-    selected_positions.resize(m, 0);
-    selected_positions[m - 1] = last_positions[best_idx];
-
+    s.selected.resize(m, 0);
+    s.selected[m - 1] = s.positions_flat[s.offsets[m - 1] + best_idx];
     let mut current_idx = best_idx;
     for qi in (1..m).rev() {
-        let prev_idx = prev_indices[qi][current_idx];
+        let prev_idx = s.prev_flat[s.offsets[qi] + current_idx];
         if prev_idx == usize::MAX {
             return None; // Should not happen if best_score is valid
         }
-        selected_positions[qi - 1] = match_positions[qi - 1][prev_idx];
+        s.selected[qi - 1] = s.positions_flat[s.offsets[qi - 1] + prev_idx];
         current_idx = prev_idx;
     }
 
-    Some(selected_positions)
+    Some(())
 }
 
 /// Calculate the final score for a set of match positions
@@ -524,16 +643,12 @@ pub(crate) fn score_prepared(items: &[PreparedItem], query: &str) -> Vec<(usize,
             .collect();
     }
 
-    let query_lower = query.to_lowercase();
-    let query_chars: Vec<char> = query_lower.chars().collect();
-
+    let ctx = QueryContext::new(query);
+    let mut scratch = PositionScratch::default();
     let mut results: Vec<(usize, MatchResult)> = items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| {
-            score_with_query_chars(&item.lower, &item.clean, &query_lower, &query_chars)
-                .map(|result| (idx, result))
-        })
+        .filter_map(|(idx, item)| positions_one(item, &ctx, &mut scratch).map(|r| (idx, r)))
         .collect();
 
     // Stable tiered sort: tier desc, score desc, original index asc
@@ -801,26 +916,28 @@ mod tests {
     #[test]
     fn test_optimal_positions_prefers_consecutive_run() {
         // Directly test the optimal position finding with a clear case
-        let item_chars: Vec<char> = "xabcxabc".chars().collect();
         let query_chars: Vec<char> = "abc".chars().collect();
+        let mut scratch = PositionScratch::default();
+        scratch.item_chars.extend("xabcxabc".chars());
 
-        let positions = find_optimal_positions(&item_chars, &query_chars).unwrap();
+        find_optimal_positions_into(&mut scratch, &query_chars).unwrap();
 
         // Should find positions 1,2,3 (first "abc") which is consecutive
         // Not 1,2,7 or other scattered combinations
-        assert_eq!(positions, vec![1, 2, 3]);
+        assert_eq!(scratch.selected, vec![1, 2, 3]);
     }
 
     #[test]
     fn test_optimal_positions_with_multiple_options() {
         // "abXXXab" with query "ab" - should prefer first "ab" at 0,1
-        let item_chars: Vec<char> = "abxxxab".chars().collect();
         let query_chars: Vec<char> = "ab".chars().collect();
+        let mut scratch = PositionScratch::default();
+        scratch.item_chars.extend("abxxxab".chars());
 
-        let positions = find_optimal_positions(&item_chars, &query_chars).unwrap();
+        find_optimal_positions_into(&mut scratch, &query_chars).unwrap();
 
         // Both 0,1 and 5,6 are consecutive, but 0,1 is earlier (higher position bonus)
-        assert_eq!(positions, vec![0, 1]);
+        assert_eq!(scratch.selected, vec![0, 1]);
     }
 
     #[test]

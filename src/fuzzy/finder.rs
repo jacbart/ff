@@ -1,5 +1,6 @@
-use crate::fuzzy::scoring;
+use crate::fuzzy::scoring::{self, MatchTier, PositionScratch, QueryContext};
 use crate::fuzzy::stream::ItemStream;
+use std::collections::HashMap;
 
 /// Match positions for highlighting
 #[derive(Debug, Clone)]
@@ -8,53 +9,118 @@ pub struct MatchPositions {
     pub score: i32,
 }
 
-/// Async fuzzy finder with streaming capabilities
+/// One match in display order: the item's original index plus the sortable
+/// parts of its score. `Copy`, so the filter path shuffles these instead of
+/// cloning strings.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScoredMatch {
+    pub(crate) idx: usize,
+    pub(crate) tier: MatchTier,
+    pub(crate) score: i32,
+}
+
+/// Display order: tier desc, score desc, original index asc.
+///
+/// The index tiebreak makes this a total order, so unstable and partial sorts
+/// produce exactly the order a full stable sort would.
+fn rank(a: &ScoredMatch, b: &ScoredMatch) -> std::cmp::Ordering {
+    b.tier
+        .cmp(&a.tier)
+        .then_with(|| b.score.cmp(&a.score))
+        .then_with(|| a.idx.cmp(&b.idx))
+}
+
+/// Async fuzzy finder with streaming capabilities.
+///
+/// Two modes share this type. *Eager* finders (`new`, `with_items_async`)
+/// materialize `get_filtered_items` and every match's highlight positions on
+/// each refilter — the long-standing public contract. *Lean* finders
+/// (`new_lean`, what the TUI uses) defer everything deferrable: queries are
+/// filtered on first read ([`ensure_filtered`](Self::ensure_filtered)),
+/// results are sorted only as far as the view asks
+/// ([`prepare_view`](Self::prepare_view)), highlight positions are computed
+/// for drawn rows only, and `get_filtered_items` stays empty — read through
+/// [`filtered_len`](Self::filtered_len)/[`filtered_item`](Self::filtered_item)
+/// instead.
 pub struct FuzzyFinder {
     pub(crate) stream: ItemStream,
     pub(crate) query: String,
-    pub(crate) filtered_items: Vec<String>,
-    pub(crate) filtered_indices: Vec<usize>,
-    pub(crate) match_positions: Vec<MatchPositions>,
+    /// Current results in display order; sorted up to `sorted_len`.
+    results: Vec<ScoredMatch>,
+    /// Length of the prefix of `results` that is in final display order.
+    /// Eager refilters always sort fully; lean ones start at 0 and sort on
+    /// demand.
+    sorted_len: usize,
+    /// Highlight positions for the current query, keyed by *original* index
+    /// (so sorting never has to move them). Eager mode fills this for every
+    /// match; lean mode only for rows passed to `prepare_view`.
+    positions: HashMap<usize, MatchPositions>,
+    /// The lowered query `results` were computed for. A new query that merely
+    /// extends it can rescore `results` instead of the whole corpus, because
+    /// subsequence matching is monotone: anything matching `ab` matched `a`.
+    results_query_lower: String,
+    /// Matched items cloned for `get_filtered_items`; maintained in eager
+    /// mode only.
+    filtered_items: Vec<String>,
     pub(crate) selected_items: std::collections::HashSet<usize>,
     pub(crate) cursor_position: usize,
     pub(crate) multi_select: bool,
-    /// Cache stores (filtered_items, filtered_indices, match_positions) for each query
-    pub(crate) query_cache: crate::fuzzy::finder::QueryCache,
+    query_cache: QueryCache,
+    eager: bool,
+    /// Lean mode: the query changed and `results` are stale.
+    query_dirty: bool,
+    scratch: PositionScratch,
 }
 
-/// Cached filter result for one query.
-///
-/// Only indices and match data are stored: keeping copies of the matched item
-/// strings made the cache cost a full clone of the result set per keystroke.
-#[derive(Debug, Clone, Default)]
-pub struct CachedQuery {
-    /// Original indices of matching items, in display order
-    pub indices: Vec<usize>,
-    /// Match positions, parallel to `indices`
-    pub matches: Vec<MatchPositions>,
+/// Cached filter result for one query: the `Copy` match records, how far they
+/// were sorted, and whatever highlight positions had been computed.
+#[derive(Clone, Default)]
+pub(crate) struct CachedQuery {
+    results: Vec<ScoredMatch>,
+    sorted_len: usize,
+    positions: HashMap<usize, MatchPositions>,
 }
 
 /// Type alias for the fuzzy finder query cache.
-pub type QueryCache = std::collections::HashMap<String, CachedQuery>;
+pub(crate) type QueryCache = HashMap<String, CachedQuery>;
 
-/// How many queries to remember. Each entry holds indices plus positions for
-/// every match, so the cache is bounded rather than growing with typed text.
+/// How many queries to remember. Each entry holds a `Copy` record per match,
+/// so the cache is bounded rather than growing with typed text.
 const MAX_CACHED_QUERIES: usize = 16;
 
 impl FuzzyFinder {
-    /// Create a new async fuzzy finder (empty)
+    /// Create a new async fuzzy finder (empty, eager).
     pub fn new(multi_select: bool) -> Self {
-        let stream = ItemStream::new();
+        Self::with_mode(multi_select, true)
+    }
+
+    /// Create a lean finder: filtering is deferred to the first read, results
+    /// are sorted only as far as [`prepare_view`](Self::prepare_view) asks,
+    /// and highlight positions are computed for prepared rows only.
+    ///
+    /// Read results through [`filtered_len`](Self::filtered_len) and
+    /// [`filtered_item`](Self::filtered_item); `get_filtered_items` stays
+    /// empty in this mode. This is what `ff`'s own TUI runs on.
+    pub fn new_lean(multi_select: bool) -> Self {
+        Self::with_mode(multi_select, false)
+    }
+
+    fn with_mode(multi_select: bool, eager: bool) -> Self {
         Self {
-            stream,
+            stream: ItemStream::new(),
             query: String::new(),
+            results: Vec::new(),
+            sorted_len: 0,
+            positions: HashMap::new(),
+            results_query_lower: String::new(),
             filtered_items: Vec::new(),
-            filtered_indices: Vec::new(),
-            match_positions: Vec::new(),
             selected_items: std::collections::HashSet::new(),
             cursor_position: 0,
             multi_select,
-            query_cache: std::collections::HashMap::new(),
+            query_cache: HashMap::new(),
+            eager,
+            query_dirty: false,
+            scratch: PositionScratch::default(),
         }
     }
 
@@ -67,89 +133,281 @@ impl FuzzyFinder {
 
     /// Update the filtered items based on the current query
     pub async fn update_filter(&mut self) {
+        self.query_dirty = false;
         if self.query.is_empty() {
-            self.filtered_items = Vec::new();
-            self.filtered_indices = Vec::new();
+            self.results.clear();
+            self.positions.clear();
+            self.results_query_lower.clear();
             for (idx, item) in self.stream.items().iter().enumerate() {
                 if !item.is_empty() {
-                    self.filtered_items.push(item.clone());
-                    self.filtered_indices.push(idx);
+                    self.results.push(ScoredMatch {
+                        idx,
+                        tier: MatchTier::Fuzzy,
+                        score: 0,
+                    });
                 }
             }
-            self.match_positions = self
-                .filtered_items
+            // Already in display order: equal tiers and scores fall back to
+            // the index tiebreak.
+            self.sorted_len = self.results.len();
+            if self.eager {
+                self.rebuild_filtered_items();
+                for m in &self.results {
+                    self.positions.insert(
+                        m.idx,
+                        MatchPositions {
+                            positions: Vec::new(),
+                            score: 0,
+                        },
+                    );
+                }
+            }
+        } else if let Some(cached) = self.query_cache.get(&self.query) {
+            self.results = cached.results.clone();
+            self.sorted_len = cached.sorted_len;
+            self.positions = cached.positions.clone();
+            self.results_query_lower = self.query.to_lowercase();
+            if self.eager {
+                self.rebuild_filtered_items();
+            }
+        } else if self.eager {
+            // The original pipeline: full scan, fully sorted, positions for
+            // every match, matched items cloned.
+            let scored = scoring::score_prepared(self.stream.prepared(), &self.query);
+            self.positions.clear();
+            self.results = scored
                 .iter()
-                .map(|_| MatchPositions {
-                    positions: Vec::new(),
-                    score: 0,
+                .map(|(idx, r)| ScoredMatch {
+                    idx: *idx,
+                    tier: r.tier,
+                    score: r.score,
                 })
                 .collect();
-        } else if let Some(cached) = self.query_cache.get(&self.query) {
-            self.filtered_indices = cached.indices.clone();
-            self.match_positions = cached.matches.clone();
-            self.filtered_items = self
-                .filtered_indices
-                .iter()
-                .map(|&idx| self.stream.item(idx).to_string())
-                .collect();
+            for (idx, r) in scored {
+                self.positions.insert(
+                    idx,
+                    MatchPositions {
+                        positions: r.positions,
+                        score: r.score,
+                    },
+                );
+            }
+            self.sorted_len = self.results.len();
+            self.results_query_lower = self.query.to_lowercase();
+            self.rebuild_filtered_items();
+            self.cache_current();
         } else {
-            // Scoring runs over the stored search keys, so no item is cloned or
-            // lowercased until it is known to match.
-            let scored = scoring::score_prepared(self.stream.prepared(), &self.query);
-
-            self.filtered_items = Vec::with_capacity(scored.len());
-            self.filtered_indices = Vec::with_capacity(scored.len());
-            self.match_positions = Vec::with_capacity(scored.len());
-
-            for (idx, result) in scored {
-                let item = self.stream.item(idx).to_string();
-                self.filtered_items.push(item);
-                self.filtered_indices.push(idx);
-                self.match_positions.push(MatchPositions {
-                    positions: result.positions,
-                    score: result.score,
-                });
+            // Lean rescan: scores only, unsorted; positions and order are
+            // produced on demand by prepare_view.
+            let ctx = QueryContext::new(&self.query);
+            let narrow = ctx.lower.starts_with(self.results_query_lower.as_str());
+            let scratch = &mut self.scratch;
+            let prepared = self.stream.prepared();
+            let mut new_results = Vec::new();
+            if narrow {
+                // Query extension: only current matches can still match.
+                for m in &self.results {
+                    if let Some(s) = scoring::score_one(&prepared[m.idx], &ctx, scratch) {
+                        new_results.push(ScoredMatch {
+                            idx: m.idx,
+                            tier: s.tier,
+                            score: s.score,
+                        });
+                    }
+                }
+            } else {
+                for (idx, prep) in prepared.iter().enumerate() {
+                    if let Some(s) = scoring::score_one(prep, &ctx, scratch) {
+                        new_results.push(ScoredMatch {
+                            idx,
+                            tier: s.tier,
+                            score: s.score,
+                        });
+                    }
+                }
             }
-
-            // Cache indices and match data only.
-            if self.query_cache.len() >= MAX_CACHED_QUERIES {
-                self.query_cache.clear();
-            }
-            self.query_cache.insert(
-                self.query.clone(),
-                CachedQuery {
-                    indices: self.filtered_indices.clone(),
-                    matches: self.match_positions.clone(),
-                },
-            );
+            self.results = new_results;
+            self.sorted_len = 0;
+            self.positions.clear();
+            self.results_query_lower = ctx.lower;
+            self.cache_current();
         }
 
         // Adjust cursor position
-        if self.cursor_position >= self.filtered_items.len() {
-            self.cursor_position = if self.filtered_items.is_empty() {
-                0
-            } else {
-                self.filtered_items.len() - 1
-            };
+        if self.cursor_position >= self.results.len() {
+            self.cursor_position = self.results.len().saturating_sub(1);
         }
+    }
+
+    /// Run the deferred refilter, if a query change is pending.
+    ///
+    /// Lean finders defer filtering from `set_query` to this call, so a burst
+    /// of query edits (a paste, a held key) costs one refilter. Reads of the
+    /// results must be preceded by it; eager finders never defer, so it is a
+    /// no-op for them.
+    pub async fn ensure_filtered(&mut self) {
+        if self.query_dirty {
+            self.update_filter().await;
+        }
+    }
+
+    /// Sort and compute highlight positions for the rows about to be shown.
+    ///
+    /// Sorting is incremental: the top `range.end` results are put in final
+    /// display order (a partial selection sort over `Copy` records), and
+    /// positions are derived only for rows in `range` that don't have them
+    /// yet. Call [`ensure_filtered`](Self::ensure_filtered) first.
+    pub fn prepare_view(&mut self, range: std::ops::Range<usize>) {
+        self.ensure_sorted_to(range.end);
+        if self.query.is_empty() {
+            return;
+        }
+        let ctx = QueryContext::new(&self.query);
+        let scratch = &mut self.scratch;
+        let prepared = self.stream.prepared();
+        for i in range {
+            let Some(&m) = self.results.get(i) else { break };
+            if self.positions.contains_key(&m.idx) {
+                continue;
+            }
+            if let Some(r) = scoring::positions_one(&prepared[m.idx], &ctx, scratch) {
+                self.positions.insert(
+                    m.idx,
+                    MatchPositions {
+                        positions: r.positions,
+                        score: r.score,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Put the first `k` results into final display order.
+    fn ensure_sorted_to(&mut self, k: usize) {
+        let len = self.results.len();
+        let k = k.min(len);
+        if k == 0 || self.sorted_len >= k {
+            return;
+        }
+        if k + k >= len {
+            // Not worth a partial sort; finish the job.
+            self.results.sort_unstable_by(rank);
+            self.sorted_len = len;
+        } else {
+            self.results.select_nth_unstable_by(k - 1, rank);
+            self.results[..k].sort_unstable_by(rank);
+            self.sorted_len = k;
+        }
+    }
+
+    /// Put every result into final display order.
+    fn ensure_sorted_full(&mut self) {
+        self.ensure_sorted_to(self.results.len());
+    }
+
+    /// Store the current results under the current query.
+    fn cache_current(&mut self) {
+        if self.query_cache.len() >= MAX_CACHED_QUERIES {
+            self.query_cache.clear();
+        }
+        self.query_cache.insert(
+            self.query.clone(),
+            CachedQuery {
+                results: self.results.clone(),
+                sorted_len: self.sorted_len,
+                positions: self.positions.clone(),
+            },
+        );
+    }
+
+    /// Clone the matched items for `get_filtered_items` (eager mode).
+    fn rebuild_filtered_items(&mut self) {
+        self.filtered_items = self
+            .results
+            .iter()
+            .map(|m| self.stream.item(m.idx).to_string())
+            .collect();
     }
 
     /// Get match positions for a specific item index
     pub fn get_match_positions(&self, index: usize) -> Option<&MatchPositions> {
-        self.match_positions.get(index)
+        let m = self.results.get(index)?;
+        self.positions.get(&m.idx)
     }
 
     /// Add new items asynchronously
     pub async fn add_items(&mut self, new_items: Vec<String>) {
+        let old_len = self.stream.items().len();
         self.stream.add_items(new_items);
-        // Clear cache when items change
+        // Cached queries describe a corpus that no longer exists.
         self.query_cache.clear();
-        self.update_filter().await;
+
+        if self.eager || self.query_dirty {
+            // Eager keeps its full-refilter contract; a pending query change
+            // has to rescan everything anyway.
+            self.update_filter().await;
+            return;
+        }
+
+        // Incremental ingest: the old results are still correct for the old
+        // items, so score only the batch and merge. Streaming N items in B
+        // batches costs O(N·B) merge moves of Copy records instead of B full
+        // rescans with per-match clones.
+        let total = self.stream.items().len();
+        if self.query.is_empty() {
+            for idx in old_len..total {
+                if !self.stream.item(idx).is_empty() {
+                    self.results.push(ScoredMatch {
+                        idx,
+                        tier: MatchTier::Fuzzy,
+                        score: 0,
+                    });
+                }
+            }
+            // Appended in index order onto an index-ordered list.
+            self.sorted_len = self.results.len();
+            return;
+        }
+
+        let ctx = QueryContext::new(&self.query);
+        let scratch = &mut self.scratch;
+        let prepared = self.stream.prepared();
+        let mut batch: Vec<ScoredMatch> = Vec::new();
+        for (offset, prep) in prepared[old_len..].iter().enumerate() {
+            if let Some(s) = scoring::score_one(prep, &ctx, scratch) {
+                batch.push(ScoredMatch {
+                    idx: old_len + offset,
+                    tier: s.tier,
+                    score: s.score,
+                });
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        batch.sort_unstable_by(rank);
+        self.ensure_sorted_full();
+        let mut merged = Vec::with_capacity(self.results.len() + batch.len());
+        let mut a = self.results.iter().copied().peekable();
+        let mut b = batch.into_iter().peekable();
+        while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
+            if rank(&x, &y).is_le() {
+                merged.push(x);
+                a.next();
+            } else {
+                merged.push(y);
+                b.next();
+            }
+        }
+        merged.extend(a);
+        merged.extend(b);
+        self.sorted_len = merged.len();
+        self.results = merged;
     }
 
     /// Move cursor up or down (wraps around)
     pub fn move_cursor(&mut self, direction: i32) {
-        let len = self.filtered_items.len();
+        let len = self.results.len();
         if len == 0 {
             return;
         }
@@ -178,7 +436,7 @@ impl FuzzyFinder {
     /// Move cursor up or down without wrapping (clamps to bounds)
     /// Returns true if the cursor actually moved, false if it was already at the boundary
     pub fn move_cursor_clamped(&mut self, direction: i32) -> bool {
-        let len = self.filtered_items.len();
+        let len = self.results.len();
         if len == 0 {
             return false;
         }
@@ -199,11 +457,11 @@ impl FuzzyFinder {
 
     /// Toggle selection in multi-select mode
     pub fn toggle_selection(&mut self) {
-        if self.filtered_items.is_empty() {
+        if self.results.is_empty() {
             return;
         }
 
-        let selected_index = self.filtered_indices[self.cursor_position];
+        let selected_index = self.results[self.cursor_position].idx;
         if self.selected_items.contains(&selected_index) {
             self.selected_items.remove(&selected_index);
         } else {
@@ -230,15 +488,40 @@ impl FuzzyFinder {
         self.selected_items.contains(&original_index)
     }
 
-    /// Set query and update filter
+    /// Set the query. Eager finders refilter immediately; lean finders defer
+    /// to [`ensure_filtered`](Self::ensure_filtered), so a burst of edits is
+    /// filtered once.
     pub async fn set_query(&mut self, query: String) {
         self.query = query;
-        self.update_filter().await;
+        if self.eager {
+            self.update_filter().await;
+        } else {
+            self.query_dirty = true;
+        }
     }
 
-    /// Get filtered items
+    /// Get filtered items.
+    ///
+    /// Maintained by eager finders only; a [`new_lean`](Self::new_lean) finder
+    /// keeps this empty and is read through
+    /// [`filtered_len`](Self::filtered_len)/[`filtered_item`](Self::filtered_item),
+    /// which never clone.
     pub fn get_filtered_items(&self) -> &[String] {
         &self.filtered_items
+    }
+
+    /// Number of items matching the current query.
+    pub fn filtered_len(&self) -> usize {
+        self.results.len()
+    }
+
+    /// The matched item at this display position, without cloning.
+    ///
+    /// In lean mode the position must be inside a range already passed to
+    /// [`prepare_view`](Self::prepare_view) for the display *order* to be
+    /// final; the set of items is correct either way.
+    pub fn filtered_item(&self, position: usize) -> Option<&str> {
+        self.results.get(position).map(|m| self.stream.item(m.idx))
     }
 
     /// Get the total number of items ingested, regardless of the current query.
@@ -248,7 +531,7 @@ impl FuzzyFinder {
 
     /// Get the original index for a filtered item at the given position
     pub fn get_original_index(&self, position: usize) -> Option<usize> {
-        self.filtered_indices.get(position).cloned()
+        self.results.get(position).map(|m| m.idx)
     }
 
     /// Get cursor position

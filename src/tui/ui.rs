@@ -348,7 +348,10 @@ async fn run_event_loop(
     multi_select: bool,
     config: &mut TuiConfig,
 ) -> Result<Vec<(usize, String)>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut fuzzy_finder = FuzzyFinder::new(multi_select);
+    // Lean mode: refiltering, sorting and highlight positions are deferred to
+    // the reads below, so they are paid once per frame and only for the rows
+    // actually drawn.
+    let mut fuzzy_finder = FuzzyFinder::new_lean(multi_select);
     let mut stdout = io::stderr();
 
     // Per-item indicators storage (keyed by item text)
@@ -489,6 +492,10 @@ async fn run_event_loop(
             needs_redraw = true;
         }
 
+        // A burst of query edits is refiltered once, here, before anything
+        // reads the results.
+        fuzzy_finder.ensure_filtered().await;
+
         // Fresh dimensions every tick, so a resize never leaves the layout
         // math working against a stale width.
         let (term_width, term_height) = size()?;
@@ -519,7 +526,7 @@ async fn run_event_loop(
         }
 
         // Ensure scroll offset is valid (e.g. if list shrank)
-        let total_items = fuzzy_finder.get_filtered_items().len();
+        let total_items = fuzzy_finder.filtered_len();
         if scroll_offset > total_items {
             scroll_offset = total_items.saturating_sub(available_height as usize);
         }
@@ -612,14 +619,16 @@ async fn run_event_loop(
 
             // Draw items with per-item indicators (confined to left pane)
             if tui_height >= 2 && available_height > 0 {
-                let filtered_items = fuzzy_finder.get_filtered_items();
-                let visible_items = filtered_items
-                    .iter()
-                    .skip(scroll_offset)
-                    .take(available_height as usize);
+                let visible = scroll_offset..scroll_offset + available_height as usize;
+                // Sort this window into final order and derive its highlight
+                // positions; everything off-screen stays unsorted and
+                // positionless.
+                fuzzy_finder.prepare_view(visible.clone());
 
-                for (i, item) in visible_items.enumerate() {
-                    let absolute_index = scroll_offset + i;
+                for (i, absolute_index) in visible.enumerate() {
+                    let Some(item) = fuzzy_finder.filtered_item(absolute_index) else {
+                        break;
+                    };
                     let row = (i + 1) as u16; // Row in buffer (0 is prompt)
 
                     let is_cursor = absolute_index == fuzzy_finder.get_cursor_position();
@@ -1017,10 +1026,9 @@ fn maybe_update_preview(
         return;
     }
     let cursor_pos = fuzzy_finder.get_cursor_position();
-    if cursor_pos >= fuzzy_finder.get_filtered_items().len() {
+    let Some(item) = fuzzy_finder.filtered_item(cursor_pos).map(str::to_string) else {
         return;
-    }
-    let item = fuzzy_finder.get_filtered_items()[cursor_pos].clone();
+    };
     if !preview_state.needs_respawn(&item) {
         return;
     }
