@@ -196,6 +196,28 @@ fn unknown_flags_are_rejected() {
 }
 
 #[test]
+fn logs_mode_still_filters_without_a_tty() {
+    // `--logs` only configures the TUI, so it has nothing to say in filter mode
+    // and must not get in the way of it.
+    let output = ff(&["--logs", "--filter", "warn", "INFO ok", "WARN disk"]);
+
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    assert_eq!(stdout(&output), "WARN disk\n");
+}
+
+#[test]
+fn logs_mode_rejects_a_competing_default_preview() {
+    let output = ff(&["--logs", "-p", "cat", "apple"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--logs sets the default preview rule"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn filter_mode_exits_cleanly_when_stdout_closes_early() {
     // `ff --filter … | head` closes the pipe early. Writing to it must not
     // panic with "failed printing to stdout".

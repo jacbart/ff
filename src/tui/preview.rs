@@ -7,6 +7,13 @@ use std::collections::HashMap;
 /// Sentinel value for the smart auto-preview rule
 const AUTO_SENTINEL: &str = "__auto__";
 
+/// Sentinel value for the built-in log renderer.
+///
+/// Unlike every other rule this one never becomes a shell command: the item *is*
+/// the content, so `maybe_update_preview` renders it in-process through
+/// [`crate::tui::logview`] instead of spawning a child.
+pub(crate) const LOGS_SENTINEL: &str = "__logs__";
+
 /// Preview rule: command template + optional extension filter
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewRule {
@@ -24,11 +31,18 @@ impl PreviewRule {
     /// - `"bat {rs,toml}"` → rule for .rs and .toml
     /// - `"bat {}"` → explicit default rule
     /// - `"auto"` → smart auto-preview rule
+    /// - `"logs"` → built-in log renderer (no child process)
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("auto") {
             return Ok(Self {
                 cmd: AUTO_SENTINEL.to_string(),
+                exts: vec![],
+            });
+        }
+        if trimmed.eq_ignore_ascii_case("logs") {
+            return Ok(Self {
+                cmd: LOGS_SENTINEL.to_string(),
                 exts: vec![],
             });
         }
@@ -761,27 +775,34 @@ fn shell_escape_single_quote(s: &str) -> String {
     s.replace('\'', "'\"'\"'")
 }
 
-/// Build preview command from rules and item.
+/// Pick the rule that applies to an item.
 ///
 /// Rules are scanned in order:
 ///   1. First rule whose exts contain the item's extension
 ///   2. First rule with empty exts (default)
 ///
-/// If no rule matches, returns empty string.
-pub fn build_preview_command(item: &str, rules: &[PreviewRule]) -> String {
-    let clean_item = strip_ansi_sequences(item);
-    let ext = std::path::Path::new(&clean_item)
+/// Split out of [`build_preview_command`] so a caller can tell *which* rule
+/// matched before committing to a shell command -- the log sentinel never
+/// becomes one.
+pub(crate) fn match_rule<'a>(item: &str, rules: &'a [PreviewRule]) -> Option<&'a PreviewRule> {
+    let ext = std::path::Path::new(item)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
 
-    // Find matching rule
-    let rule = ext
-        .as_ref()
+    ext.as_ref()
         .and_then(|e| rules.iter().find(|r| r.matches_ext(e)))
-        .or_else(|| rules.iter().find(|r| r.exts.is_empty()));
+        .or_else(|| rules.iter().find(|r| r.exts.is_empty()))
+}
 
-    let Some(rule) = rule else {
+/// Build a preview command for an item, or an empty string if no rule matched.
+///
+/// The log sentinel has no command form, so it is handled before this is ever
+/// called; reaching here with one yields the literal sentinel plus the item,
+/// which is why `maybe_update_preview` checks the rule first.
+pub fn build_preview_command(item: &str, rules: &[PreviewRule]) -> String {
+    let clean_item = strip_ansi_sequences(item);
+    let Some(rule) = match_rule(&clean_item, rules) else {
         return String::new();
     };
 
@@ -969,6 +990,36 @@ mod tests {
 
         let r2 = PreviewRule::parse("AUTO").unwrap();
         assert_eq!(r2.cmd, AUTO_SENTINEL);
+    }
+
+    #[test]
+    fn parses_the_logs_sentinel() {
+        for spelling in ["logs", "LOGS", " logs "] {
+            let rule = PreviewRule::parse(spelling).unwrap();
+            assert_eq!(rule.cmd, LOGS_SENTINEL, "{spelling:?}");
+            assert!(rule.exts.is_empty(), "{spelling:?}");
+        }
+    }
+
+    #[test]
+    fn match_rule_prefers_an_extension_rule_then_the_default() {
+        let rules = vec![
+            PreviewRule::parse("bat {rs,toml}").unwrap(),
+            PreviewRule::parse("logs").unwrap(),
+        ];
+        assert_eq!(match_rule("main.rs", &rules).unwrap().cmd, "bat");
+        // A log line has no extension, so it lands on the default rule -- as does
+        // anything whose extension no rule claims.
+        assert_eq!(
+            match_rule("Dec 19 22:00:04 cork systemd[1]: hi", &rules)
+                .unwrap()
+                .cmd,
+            LOGS_SENTINEL
+        );
+        assert_eq!(match_rule("notes.md", &rules).unwrap().cmd, LOGS_SENTINEL);
+        // No default rule and no extension match means no preview at all.
+        let only_ext = vec![PreviewRule::parse("bat {rs}").unwrap()];
+        assert!(match_rule("notes.md", &only_ext).is_none());
     }
 
     #[test]

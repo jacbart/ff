@@ -46,6 +46,8 @@ pub struct RunOptions {
     pub fullscreen: bool,
     /// Prompt drawn left of the query; `None` keeps the default `"> "`
     pub prompt: Option<String>,
+    /// Log mode: the built-in log preview, plus rows tinted by severity
+    pub logs: bool,
 }
 
 /// Actions that can be performed by the CLI application.
@@ -117,7 +119,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
             match name {
                 "version" | "help" | "multi-select" | "line-number" | "help-text"
-                | "preview-auto" | "fullscreen" => {
+                | "preview-auto" | "fullscreen" | "logs" => {
                     // Boolean flags take no value. --help and --version are acted
                     // on by plan_cli_action before parsing even starts.
                     if let Some(value) = inline {
@@ -129,6 +131,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         "help-text" => parsed.options.show_help_text = true,
                         "preview-auto" => parsed.options.preview_auto = true,
                         "fullscreen" => parsed.options.fullscreen = true,
+                        "logs" => parsed.options.logs = true,
                         _ => {}
                     }
                 }
@@ -191,6 +194,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     'V' | 'h' => {}
                     'm' => parsed.options.multi_select = true,
                     'n' => parsed.options.line_number = true,
+                    'l' => parsed.options.logs = true,
                     'p' => {
                         // Everything after -p in the same token is its value.
                         let attached: String = flags[pos + 1..].iter().collect();
@@ -231,6 +235,23 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
 
         idx += 1;
+    }
+
+    // `--logs` is shorthand for `-p logs --preview-auto`: it claims the default
+    // preview rule, so an explicit default alongside it is a contradiction worth
+    // saying out loud rather than letting the generic duplicate-rule error land.
+    if parsed.options.logs {
+        if has_default_preview {
+            return Err(
+                "--logs sets the default preview rule; remove the conflicting --preview"
+                    .to_string(),
+            );
+        }
+        parsed
+            .options
+            .preview_rules
+            .push(PreviewRule::parse("logs")?);
+        parsed.options.preview_auto = true;
     }
 
     Ok(parsed)
@@ -392,6 +413,49 @@ mod tests {
         // It takes no value.
         let err = parse_args(&to_args(&["ff", "--fullscreen=yes"])).unwrap_err();
         assert!(err.contains("does not take a value"), "got: {err}");
+    }
+
+    #[test]
+    fn logs_flag_installs_the_log_preview_rule() {
+        for spelling in [["ff", "--logs", "file.txt"], ["ff", "-l", "file.txt"]] {
+            let parsed = parse(&spelling);
+            assert!(parsed.options.logs, "{spelling:?}");
+            // `--logs` is shorthand for `-p logs --preview-auto`.
+            assert!(parsed.options.preview_auto, "{spelling:?}");
+            assert_eq!(
+                parsed.options.preview_rules,
+                vec![PreviewRule::parse("logs").unwrap()],
+                "{spelling:?}"
+            );
+        }
+        assert!(!parse(&["ff", "file.txt"]).options.logs);
+        // It takes no value.
+        let err = parse_args(&to_args(&["ff", "--logs=json"])).unwrap_err();
+        assert!(err.contains("does not take a value"), "got: {err}");
+    }
+
+    #[test]
+    fn logs_flag_rejects_a_competing_default_preview() {
+        let err = parse_args(&to_args(&["ff", "--logs", "-p", "cat", "file.txt"])).unwrap_err();
+        assert!(
+            err.contains("--logs sets the default preview rule"),
+            "got: {err}"
+        );
+        // An extension-scoped rule is not a default rule, so it composes fine.
+        let parsed = parse(&["ff", "--logs", "-p", "bat {rs}", "file.txt"]);
+        assert_eq!(parsed.options.preview_rules.len(), 2);
+    }
+
+    #[test]
+    fn logs_rule_is_also_reachable_through_preview() {
+        let parsed = parse(&["ff", "-p", "logs", "file.txt"]);
+        assert_eq!(
+            parsed.options.preview_rules,
+            vec![PreviewRule::parse("logs").unwrap()]
+        );
+        // Without --logs the pane stays closed until Ctrl+P.
+        assert!(!parsed.options.preview_auto);
+        assert!(!parsed.options.logs);
     }
 
     #[test]

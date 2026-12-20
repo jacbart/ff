@@ -86,9 +86,22 @@ fn configuration() -> TuiConfig {
     }
 }
 
+/// LIBRARY.md -> Log rendering
+fn log_rendering() {
+    use ff::tui::{LogLevel, detect_level, logview};
+
+    let line = r#"{"PRIORITY":"3","MESSAGE":"upstream timed out"}"#;
+    assert_eq!(detect_level(line), LogLevel::Error);
+
+    // Pre-wrapped to 60 columns: one StyledLine per display row.
+    let rows = logview::render(line, 60);
+    assert!(!rows.is_empty());
+}
+
 /// Nothing here should actually run -- opening a TUI from `cargo build` would
 /// be rude -- so this only has to typecheck and link.
 fn main() {
+    log_rendering();
     if std::env::args().len() > 100_000 {
         let _ = indicator_variants();
         let (_session, _future) = FuzzyFinderSession::with_config(true, configuration());

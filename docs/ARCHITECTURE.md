@@ -33,6 +33,7 @@ three share the same engine and TUI.
 | `src/tui/controls.rs` | Legacy synchronous key handler and the `Action` enum. |
 | `src/tui/buffer.rs` | `Cell`/`Style`/`ScreenBuffer`; double-buffered ANSI rendering. |
 | `src/tui/preview.rs` | Preview rules, command building/escaping, ANSI parsing, pane state. |
+| `src/tui/logview.rs` | The built-in log renderer: severity detection for rows, and JSON/syslog/logfmt/plain formatting, wrapped, for the pane. Pure — no I/O, no process. |
 | `src/tui/layout.rs` | Cursor/size fallbacks via `stderr` queries and `stty`. |
 | `src/cli/mod.rs`, `src/fuzzy/mod.rs` | Module wiring only. |
 | `src/tui/mod.rs` | Module wiring plus the `tui` re-export surface (§5). |
@@ -146,15 +147,26 @@ Terminal restoration (leave alternate screen / clear inline rows / show cursor /
 ### 2.4 Preview pane
 
 `maybe_update_preview` runs when the preview is visible and the cursor moved to a
-different item:
+different item. `match_rule` picks the rule first, because one rule does not
+become a command at all:
 
 ```
-item + rules → build_preview_command()   // {ext} filters, "auto" sentinel, shell escaping
-             → inject_color_flag()       // bat/eza/exa get --color=always
-             → spawn_preview_task()      // blocking worker: sh -c … with stdout/stderr drained
-             → parse_ansi_output()       // → StyledLine (text, fg, bg, bold, underline)
-             → std::sync::mpsc → PreviewState::apply_result / cache
+item + rules → match_rule()              // {ext} filters, then the default rule
+  ├─ "logs" sentinel → logview::render(item, pane_width)   // in-process, no child
+  │                  → PreviewState::apply_result / cache
+  └─ otherwise      → build_preview_command()   // "auto" sentinel, shell escaping
+                    → inject_color_flag()       // bat/eza/exa get --color=always
+                    → spawn_preview_task()      // blocking worker: sh -c … drained
+                    → parse_ansi_output()       // → StyledLine (text, fg, bg, bold, underline)
+                    → std::sync::mpsc → PreviewState::apply_result / cache
 ```
+
+The log branch is the only preview that renders without a process. It can be
+synchronous because formatting one record is microseconds, so the pane fills in
+the same frame the cursor moved. Its cache key carries the pane width
+(`__logs__:<width>:<item>`) since the lines are pre-wrapped to it — a resize has
+to re-render, where a command preview does not. Nothing else in the codebase
+wraps: `render_preview_to_buffer` draws one `StyledLine` per row and clips.
 
 Lifetime rules:
 
@@ -291,6 +303,9 @@ surface itself.
   `ItemIndicator`, `GlobalStatus`, `TuiCommand`, `PreviewState`, `PreviewResult`,
   `PreviewUpdate`, `PreviewRule`, `Color` (re-exported from crossterm so that
   building an indicator needs no direct dependency on it).
+- Log rendering: `tui::{LogLevel, detect_level}` plus `tui::logview::render`,
+  which keeps its module prefix because a bare `render` would not say what it
+  renders.
 - Sessions: `FuzzyFinderSession`, `FuzzyFinderWithIndicators`, `SessionResult`.
 - Build metadata: `get_build_info` (populated by `build.rs`).
 
@@ -375,8 +390,14 @@ Measured on x86_64-linux, Rust 1.99.0, after v2.0.2:
 
 | Build | Size | Headroom |
 |---|---|---|
-| `cargo build --release` | 871,448 bytes (851 KiB) | 177,128 bytes |
-| `nix build` | 861,048 bytes (840 KiB) | 187,528 bytes |
+| `cargo build --release` | 945,328 bytes (923 KiB) | 103,248 bytes |
+| `nix build` | 933,824 bytes (911 KiB) | 114,752 bytes |
+
+The log renderer (`src/tui/logview.rs`) costs ~45 KiB of that, spread across the
+module rather than concentrated anywhere: `render` ~9 KiB with the four parsers
+inlined into it, `render_fields` ~5.7 KiB, `wrap_tokens` ~5.4 KiB, and a long
+tail. Trimming generic string parameters and runtime-width `format!` calls was
+measured and changed nothing, so the cost is the four formats, not the plumbing.
 
 The Nix build is the one the gate measures (`checks.<system>.binary-size` via
 `nix flake check`). It used to sit 169 KiB *above* the cargo build with only

@@ -47,8 +47,9 @@ ff [OPTIONS] [INPUT]
 | `--height <N>` | Max TUI height in lines (default: 50% of terminal) |
 | `--height-percentage <N>` | Max TUI height as % of terminal |
 | `--fullscreen` | Start in fullscreen (`Ctrl+F` toggles at runtime) |
-| `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode) |
+| `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode, `logs` for the built-in log renderer) |
 | `--preview-auto` | Start with the preview pane visible (`Ctrl+P` toggles it) |
+| `-l`, `--logs` | Log mode: tint rows by severity, format the selected record in the preview |
 | `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
@@ -100,6 +101,43 @@ The pane starts hidden. `Ctrl+P` toggles it, `Right` focuses it, and `Ctrl+D`
 and `Ctrl+U` scroll it in chunks:
 
 ![Ctrl+P reveals the preview pane; bat highlights the .rs files and the auto rule handles the rest](docs/demo/ff-preview.gif)
+
+### Logs
+
+`--logs` is for reading a log stream rather than picking a file out of one. The
+list stays one line per record -- which is what makes it searchable -- and the
+preview pane shows the record under the cursor, formatted:
+
+```bash
+# Follow a unit, search its history as it arrives
+journalctl -fu nginx | ff --logs
+
+# Structured records: the JSON is searchable, the preview is readable
+journalctl -n 2000 -o json | ff --logs
+
+# Works on anything line-oriented
+ff --logs /var/log/syslog
+kubectl logs -f deploy/api | ff --logs
+```
+
+Rows are tinted by severity -- errors red and bold, warnings yellow, debug and
+trace grey -- and the preview understands four shapes:
+
+| Input | Preview |
+|---|---|
+| JSON object | `time`/`level`/`source` header, the message as a wrapped block, remaining fields as an aligned table, journald's `_`-prefixed fields grey at the bottom |
+| `journalctl`/syslog | split into `time`, `host`, `unit`, `pid` and the message |
+| logfmt (`level=error msg="…"`) | one key per line |
+| anything else | the raw line, wrapped, with level names, paths, URLs, quoted runs and numbers tinted |
+
+Nothing is spawned to do this -- the renderer is built in, so the pane fills in
+the same frame the cursor moves, and lines are wrapped to the pane instead of
+truncated. A line that already carries ANSI color keeps it. Timestamps given as
+epoch values render in UTC.
+
+`--logs` is shorthand for `-p logs --preview-auto`; `-p logs` on its own gives
+the same preview with the pane starting hidden, and composes with
+extension-scoped rules.
 
 ### Non-interactive filtering
 

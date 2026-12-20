@@ -18,7 +18,10 @@ pub fn print_usage() {
     eprintln!("      --height-percentage <N>    Max TUI height as % of terminal");
     eprintln!("      --fullscreen               Start fullscreen (Ctrl+F toggles)");
     eprintln!(
-        "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} to filter\n                                 by extension, 'auto' for smart detection)"
+        "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} to filter\n                                 by extension, 'auto' for smart detection,\n                                 'logs' for the built-in log renderer)"
+    );
+    eprintln!(
+        "  -l, --logs                     Log mode: tint rows by severity and format the\n                                 selected record in the preview (= -p logs\n                                 --preview-auto)"
     );
     eprintln!(
         "      --preview-auto             Start with the preview pane visible (Ctrl+P toggles)"
@@ -43,6 +46,7 @@ pub fn print_usage() {
     eprintln!("  ls | ff -p 'cat'               Preview with cat (default rule)");
     eprintln!("  ls | ff -p 'bat {{rs,toml}}' -p 'glow {{md}}' -p 'cat'");
     eprintln!("  ls | ff -p 'bat' --preview-auto");
+    eprintln!("  journalctl -fu nginx | ff --logs   Follow a unit's log, formatted in the preview");
 }
 
 #[cfg(test)]

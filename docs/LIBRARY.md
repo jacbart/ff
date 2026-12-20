@@ -112,6 +112,27 @@ let config = TuiConfig {
 let (session, tui_future) = FuzzyFinderSession::with_config(true, config);
 ```
 
+## Log rendering
+
+The renderer behind `ff --logs` is a pair of pure functions, usable on their own
+— `detect_level` to tint a row, `logview::render` to format one record into
+`StyledLine`s wrapped to a width you choose:
+
+```rust
+use ff::tui::{LogLevel, detect_level, logview};
+
+let line = r#"{"PRIORITY":"3","MESSAGE":"upstream timed out"}"#;
+assert_eq!(detect_level(line), LogLevel::Error);
+
+// Pre-wrapped to 60 columns: one StyledLine per display row.
+let rows = logview::render(line, 60);
+assert!(!rows.is_empty());
+```
+
+To get the same preview inside your own finder, add the `logs` rule
+(`PreviewRule::parse("logs")`) — `run_event_loop` renders it in-process rather
+than spawning anything.
+
 ## Feature flags
 
 Default features are `["cli"]`, so a plain dependency behaves as you would expect.

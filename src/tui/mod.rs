@@ -7,6 +7,9 @@ pub mod preview;
 pub mod ui;
 
 pub use buffer::ScreenBuffer;
+// `logview::render` keeps its module prefix: a bare `render` at this level would
+// say nothing about what it renders.
+pub use logview::{LogLevel, detect_level};
 pub use preview::{
     PREVIEW_TIMEOUT, PreviewCache, PreviewResult, PreviewRule, PreviewState, PreviewTask,
     PreviewUpdate, StyledLine, parse_ansi_output,

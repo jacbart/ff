@@ -3,9 +3,10 @@ use crate::tui::buffer::ScreenBuffer;
 use crate::tui::controls::Action;
 use crate::tui::events;
 use crate::tui::layout;
+use crate::tui::logview;
 use crate::tui::preview::{
-    PreviewState, PreviewTask, PreviewUpdate, build_preview_command, parse_ansi_output,
-    render_preview_to_buffer, spawn_preview_task,
+    LOGS_SENTINEL, PreviewResult, PreviewState, PreviewTask, PreviewUpdate, build_preview_command,
+    match_rule, parse_ansi_output, render_preview_to_buffer, spawn_preview_task,
 };
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -741,14 +742,19 @@ async fn run_event_loop(
             prev_valid = true;
             needs_redraw = false;
 
-            // Trigger preview on initial load / redraw
-            maybe_update_preview(
+            // Trigger preview on initial load / redraw. A preview that resolved
+            // without a child process -- the log renderer, or a cache hit --
+            // changed the pane after this frame was drawn, so ask for another.
+            if maybe_update_preview(
                 &fuzzy_finder,
                 &mut preview_state,
                 config,
                 &preview_tx,
                 &mut preview_task,
-            );
+                right_width,
+            ) {
+                needs_redraw = true;
+            }
         }
 
         // Handle input with timeout to allow stream processing; while the
@@ -881,6 +887,7 @@ async fn run_event_loop(
                         config,
                         &preview_tx,
                         &mut preview_task,
+                        right_width,
                     );
                 }
                 continue;
@@ -1029,23 +1036,55 @@ fn clear_inline_rows<W: Write>(out: &mut W, row: u16, height: u16) -> io::Result
     out.flush()
 }
 
-/// Trigger preview update if needed
+/// Trigger preview update if needed.
+///
+/// Returns `true` when the pane's contents changed during the call, which only
+/// the in-process log renderer can do: a spawned command answers later through
+/// `preview_rx`, and that drain already asks for a repaint.
 fn maybe_update_preview(
     fuzzy_finder: &FuzzyFinder,
     preview_state: &mut PreviewState,
     config: &TuiConfig,
     preview_sender: &std::sync::mpsc::Sender<PreviewUpdate>,
     preview_task: &mut Option<PreviewTask>,
-) {
+    preview_width: u16,
+) -> bool {
     if !preview_state.visible || config.preview_rules.is_empty() {
-        return;
+        return false;
     }
     let cursor_pos = fuzzy_finder.get_cursor_position();
     let Some(item) = fuzzy_finder.filtered_item(cursor_pos).map(str::to_string) else {
-        return;
+        return false;
     };
+
+    // The log renderer runs in-process: the item *is* the content, so there is
+    // nothing to spawn, and the result lands in the same frame. Its key carries
+    // the pane width because the lines are pre-wrapped to it -- a resize has to
+    // re-render where a command preview would not.
+    if matches!(
+        match_rule(&item, &config.preview_rules),
+        Some(rule) if rule.cmd == LOGS_SENTINEL
+    ) {
+        let key = format!("{LOGS_SENTINEL}:{preview_width}:{item}");
+        if item == preview_state.current_item && key == preview_state.current_key {
+            return false;
+        }
+        if let Some(task) = preview_task.take() {
+            task.cancel();
+        }
+        preview_state.start_loading(&item, &key);
+        if preview_state.loading {
+            let lines = logview::render(&item, preview_width);
+            preview_state.apply_result(PreviewUpdate {
+                item,
+                result: PreviewResult::Success(lines),
+            });
+        }
+        return true;
+    }
+
     if !preview_state.needs_respawn(&item) {
-        return;
+        return false;
     }
     if let Some(task) = preview_task.take() {
         // Kills the child process; `abort()` alone cannot stop a blocking task.
@@ -1058,15 +1097,16 @@ fn maybe_update_preview(
     if cmd.is_empty() {
         preview_state.loading = false;
         preview_state.error = Some("No preview rule matched".to_string());
-        return;
+        return true;
     }
     if !preview_state.loading {
-        // Was cached
-        return;
+        // Was cached, so the pane already holds its new contents.
+        return true;
     }
     let sender = preview_sender.clone();
     let task = spawn_preview_task(item.clone(), cmd, sender);
     *preview_task = Some(task);
+    false
 }
 
 /// Create an mpsc channel for sending items to the TUI

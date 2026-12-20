@@ -300,18 +300,17 @@ struct Token {
     sty: Sty,
 }
 
-fn token(text: impl Into<String>, sty: Sty) -> Token {
+// `&str` rather than `impl Into<String>`: one instantiation instead of one per
+// argument type, and every caller already has a borrow to hand.
+fn token(text: &str, sty: Sty) -> Token {
     Token {
-        text: text.into(),
+        text: text.to_string(),
         sty,
     }
 }
 
-fn segment(
-    text: impl Into<String>,
-    sty: Sty,
-) -> (String, Option<Color>, Option<Color>, bool, bool) {
-    (text.into(), sty.fg, sty.bg, sty.bold, sty.underline)
+fn segment(text: &str, sty: Sty) -> (String, Option<Color>, Option<Color>, bool, bool) {
+    (text.to_string(), sty.fg, sty.bg, sty.bold, sty.underline)
 }
 
 /// Append a segment, merging into the previous one when the style matches, so a
@@ -556,7 +555,7 @@ fn push_row(
 ) {
     // No trailing space in the key token -- `wrap_tokens` puts one between every
     // pair, so the value column lands at `key_col + 1`.
-    let mut tokens = vec![token(format!("{key:<key_col$}"), Sty::dim())];
+    let mut tokens = vec![token(&format!("{key:<key_col$}"), Sty::dim())];
     for word in value.split_whitespace() {
         tokens.push(token(word, value_sty));
     }
