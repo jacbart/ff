@@ -24,6 +24,11 @@ rustPlatform.buildRustPackage {
   preBuild = ''
     export SOURCE_DATE_EPOCH=$(date +%s)
   '';
+  # stdenv's default fixup strips with `strip -S`, which removes debug info but
+  # keeps the symbol table -- ~170 KiB of .symtab/.strtab that cargo's own
+  # `strip = true` profile setting removes. Strip everything, like cargo does;
+  # the 1 MiB gate in flake.nix measures this output.
+  stripAllList = [ "bin" ];
   # Ship the shell/tmux integrations next to the binaries so a Nix consumer can
   # source them by store path instead of re-deriving the widgets:
   #   source ${"\${ff}"}/share/ff/ff-nav.zsh

@@ -452,7 +452,7 @@ impl FuzzyFinderWithIndicators {
 /// Returns a string like: ff v0.1.0 (built: 2024-07-11)
 pub fn get_build_info() -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let build_timestamp = option_env!("VERGEN_BUILD_TIMESTAMP").unwrap_or("");
+    let build_timestamp = option_env!("FF_BUILD_TIMESTAMP").unwrap_or("");
     let date = if build_timestamp.chars().all(|c| c.is_ascii_digit()) && !build_timestamp.is_empty()
     {
         // Parse as unix timestamp

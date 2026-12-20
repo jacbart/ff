@@ -37,7 +37,7 @@ three share the same engine and TUI.
 | `src/cli/mod.rs`, `src/fuzzy/mod.rs` | Module wiring only. |
 | `src/tui/mod.rs` | Module wiring plus the `tui` re-export surface (§5). |
 | `src/tests.rs` | Tests that must survive `--no-default-features`. |
-| `build.rs` | `vergen` build metadata, read back by `get_build_info`. |
+| `build.rs` | Emits the build-timestamp env var read back by `get_build_info`. |
 | `shell/` | Sourceable shell and tmux integrations (not Rust) — see [`WORKFLOW.md`](WORKFLOW.md). |
 | `docs/preview.example.toml` | The built-in preview cascades written out as a config file; installed alongside `shell/` into `$out/share/ff`. |
 | `docs/LIBRARY.md` | The embedding guide; its Rust snippets are compile-checked by `examples/readme_snippets.rs`. |
@@ -284,7 +284,7 @@ surface itself.
   `PreviewUpdate`, `PreviewRule`, `Color` (re-exported from crossterm so that
   building an indicator needs no direct dependency on it).
 - Sessions: `FuzzyFinderSession`, `FuzzyFinderWithIndicators`, `SessionResult`.
-- Build metadata: `get_build_info` (populated by `build.rs` through `vergen`).
+- Build metadata: `get_build_info` (populated by `build.rs`).
 
 All of these are behind a Cargo feature (see §1.1):
 
@@ -294,7 +294,7 @@ All of these are behind a Cargo feature (see §1.1):
   session handles) require the `tui` feature.
 - `cli_main` requires the `cli` feature.
 
-Default features are `["cli"]`, so `cargo add ff` behaves as before; the split
+Default features are `["cli"]`, so a plain dependency behaves as before; the split
 only matters to consumers who opt out with `default-features = false`.
 
 ---
@@ -347,17 +347,22 @@ nothing drained, which froze the TUI once 1000 items had accumulated.)
 `bin/ff` must stay below **1 MiB** (`1,048,576` bytes). `bin/ff-nav` and the
 data files in `shell/` are not counted.
 
-Measured on x86_64-linux, Rust 1.99.0, at v2.0.2:
+Measured on x86_64-linux, Rust 1.99.0, after v2.0.2:
 
 | Build | Size | Headroom |
 |---|---|---|
-| `cargo build --release` | 873,480 bytes (853 KiB) | 175,096 bytes |
-| `nix build` | 1,042,256 bytes (1017 KiB) | **6,320 bytes** |
+| `cargo build --release` | 871,448 bytes (851 KiB) | 177,128 bytes |
+| `nix build` | 861,048 bytes (840 KiB) | 187,528 bytes |
 
 The Nix build is the one the gate measures (`checks.<system>.binary-size` via
-`nix flake check`), and it is the one with almost nothing left. Treat the cargo
-number as a development convenience, not as headroom: a change that looks free
-at 83% of budget can fail CI at 99%.
+`nix flake check`). It used to sit 169 KiB *above* the cargo build with only
+6 KiB of headroom left; the whole gap turned out to be the symbol table.
+stdenv's fixup strips with `strip -S`, which removes debug sections but keeps
+`.symtab`/`.strtab`, while cargo's `strip = true` removes everything —
+`default.nix` now sets `stripAllList = [ "bin" ]` so both builds strip alike.
+Do not remove that line without re-measuring. (`--remap-path-prefix` was tried
+for the same purpose and *grew* the binary; the Nix build's `/build/source`
+paths are already shorter than local cargo-registry ones.)
 
 - Enforced by `scripts/check-size.sh` and by `checks.<system>.binary-size`.
 - Release profile: `opt-level = 3`, `lto = true`, `codegen-units = 1`,
@@ -365,14 +370,16 @@ at 83% of budget can fail CI at 99%.
 - If the budget is exceeded, prefer removing a dependency or trimming `tokio`
   features before changing `opt-level`. Both builds dropped ~16 KiB in the 1.2
   cycle when the `tokio/time` feature stopped being enabled, since nothing uses
-  a timer now.
+  a timer now. The 2.1 cycle turned crossterm's default features off (`events`
+  and `use-dev-tty` are the two the TUI uses) and dropped the unused `vergen`
+  build-dependency.
 
 **Cargo features are per-package, not per-binary.** A crate added for `ff-nav`
 behind a feature `ff-nav` needs is also enabled for `bin/ff`, so it costs the
-budget even though `bin/ff` never calls it. With 6 KiB of headroom this rules
-out most dependencies outright — which is why `ff-nav` shells out to `unzip` for
-its document previews and hand-rolls its `preview.toml` parser rather than
-taking a zip, XML or TOML crate.
+budget even though `bin/ff` never calls it. This still rules out casual
+dependencies — which is why `ff-nav` shells out to `unzip` for its document
+previews and hand-rolls its `preview.toml` parser rather than taking a zip,
+XML or TOML crate.
 
 ---
 
