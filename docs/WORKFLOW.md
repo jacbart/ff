@@ -212,23 +212,15 @@ above.
 
 ## Optional tools
 
-None of these are required; `ff-nav` finds them on its own and degrades to
-something readable when they are missing.
+None of these are required: `ff-nav` finds them on its own and degrades to
+something readable when they are missing. `ff-nav --tools` prints which of them
+you have and which one each file type would actually use.
 
-| Tool | What you get |
-|---|---|
-| `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
-| `chafa` or `viu` | images rendered in the preview pane instead of a one-line description |
-| `pdftotext` or `mutool` | text out of PDFs and epubs |
-| `pandoc` and friends | nicer text out of Word, spreadsheet and OpenDocument files |
-| `nvim` / `vim` / `vi` / `nano`, or any `$EDITOR` | the editor that opens for text files |
-| `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs and archives |
-| A Nerd Font | the per-type icons; without one, pass `--no-icons` |
+The one worth installing first is a **Nerd Font**, for the per-type icons —
+without one, pass `--no-icons`. After that it depends on what you open: `bat`
+for syntax highlighting, `chafa` or `viu` for images, `pdftotext` or `mutool`
+for PDFs and epubs.
 
-Run `ff-nav --tools` to see which of these you have and which one each file type
-would actually use. Every type has a fallback that needs nothing installed, so
-none of this is required.
-
-See [`ff-nav.md`](ff-nav.md) for the full preview cascades, how to override them
-from `~/.config/ff-nav/preview.toml`, and how icons and the "cd here" fallback
-chain work.
+[`ff-nav.md`](ff-nav.md#optional-tools) has the full table, the preview
+cascades behind it, how to override them from `~/.config/ff-nav/preview.toml`,
+and how the "cd here" fallback chain works.

@@ -1,9 +1,13 @@
 # Architecture
 
-`ff` is a terminal fuzzy finder with two entry points: a CLI binary (`ff`) and an
-embeddable Rust library (`ff` crate). Both share the same engine and TUI.
+How `ff` is put together, for someone changing it. The rules a change has to
+follow — and the gates it has to pass — are in [`AGENTS.md`](../AGENTS.md).
 
-- **Goal:** a fast, small (`< 1 MiB` compiled) `fzf` alternative.
+`ff` is a terminal fuzzy finder with three entry points: a CLI binary (`ff`), a
+file navigator (`ff-nav`), and an embeddable Rust library (`ff` crate). All
+three share the same engine and TUI.
+
+- **Goal:** a fast, small `fzf` alternative — `bin/ff` is held under 1 MiB (§7).
 - **Scale:** ~10.6k lines across 21 Rust files under `src/` (~11.7k / 26 counting `build.rs` and `tests/`).
 - **Runtime:** Tokio multi-thread runtime, `crossterm` for terminal control.
 
@@ -36,6 +40,7 @@ embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 | `build.rs` | `vergen` build metadata, read back by `get_build_info`. |
 | `shell/` | Sourceable shell and tmux integrations (not Rust) — see [`WORKFLOW.md`](WORKFLOW.md). |
 | `docs/preview.example.toml` | The built-in preview cascades written out as a config file; installed alongside `shell/` into `$out/share/ff`. |
+| `docs/LIBRARY.md` | The embedding guide; its Rust snippets are compile-checked by `examples/readme_snippets.rs`. |
 
 Dependency direction is strictly one-way: `bin → cli → tui → fuzzy`, with `input`
 used by `cli` and `tui`-adjacent helpers. `fuzzy` never depends on `tui`.
@@ -266,6 +271,9 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
 
 ## 5. Library surface
 
+What a consumer does with it is [`LIBRARY.md`](LIBRARY.md); this section is the
+surface itself.
+
 `src/lib.rs` re-exports:
 
 - Engine: `FuzzyFinder`, `fuzzy::{score_match, score_batch, …}`.
@@ -336,17 +344,35 @@ nothing drained, which froze the TUI once 1000 items had accumulated.)
 
 ## 7. Size budget
 
-The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
+`bin/ff` must stay below **1 MiB** (`1,048,576` bytes). `bin/ff-nav` and the
+data files in `shell/` are not counted.
 
-- Enforced by `scripts/check-size.sh` and by `checks.<system>.binary-size`
-  (`nix flake check`).
+Measured on x86_64-linux, Rust 1.99.0, at v2.0.2:
+
+| Build | Size | Headroom |
+|---|---|---|
+| `cargo build --release` | 873,480 bytes (853 KiB) | 175,096 bytes |
+| `nix build` | 1,042,256 bytes (1017 KiB) | **6,320 bytes** |
+
+The Nix build is the one the gate measures (`checks.<system>.binary-size` via
+`nix flake check`), and it is the one with almost nothing left. Treat the cargo
+number as a development convenience, not as headroom: a change that looks free
+at 83% of budget can fail CI at 99%.
+
+- Enforced by `scripts/check-size.sh` and by `checks.<system>.binary-size`.
 - Release profile: `opt-level = 3`, `lto = true`, `codegen-units = 1`,
   `panic = "abort"`, `strip = true`.
-- Reference sizes (aarch64-darwin, Rust 1.99.0): 720 KiB via cargo,
-  884 KiB via `nix build`. Both dropped ~16 KiB in the 1.2 cycle when the
-  `tokio/time` feature stopped being enabled, since nothing uses a timer now.
 - If the budget is exceeded, prefer removing a dependency or trimming `tokio`
-  features before changing `opt-level`.
+  features before changing `opt-level`. Both builds dropped ~16 KiB in the 1.2
+  cycle when the `tokio/time` feature stopped being enabled, since nothing uses
+  a timer now.
+
+**Cargo features are per-package, not per-binary.** A crate added for `ff-nav`
+behind a feature `ff-nav` needs is also enabled for `bin/ff`, so it costs the
+budget even though `bin/ff` never calls it. With 6 KiB of headroom this rules
+out most dependencies outright — which is why `ff-nav` shells out to `unzip` for
+its document previews and hand-rolls its `preview.toml` parser rather than
+taking a zip, XML or TOML crate.
 
 ---
 
@@ -359,24 +385,25 @@ The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
 | `PreparedItem` duplicates each item as `clean` + `lower` | Roughly 2× memory per item; see §6. |
 | Inline mode blocks on a cursor-position (DSR) query | A terminal that never answers makes `--height` hang. |
 | Terminal width for the *layout math* is read once before the loop, not per frame | `ScreenBuffer` is resized from a fresh `size()` on every redraw, but `left_width`/`right_width` keep the pre-loop value, so resizing mid-session leaves the preview split and the item pane's right edge at the old width until the finder is re-run. Most visible with `ff-nav`'s trailing column, which then renders past the new edge. |
-| `README`/`lib.rs` used to claim LSH and quicksort | Corrected; scoring uses a tiered stable sort. |
 
 ---
 
 ## 9. Testing
 
-- `cargo test` — 319 tests: 246 unit (209 in the library, 37 in `ff-nav`),
-  65 integration across `tests/{cli,fuzzy,input}_integration_tests.rs` (plus one
-  `#[ignore]`d benchmark in `tests/bench_filter.rs`),
-  8 doc-tests.
-- `cargo test --no-default-features` must also pass (80 tests): it is the gate
-  that keeps the matcher free of terminal and network dependencies.
-- `tests/cli_integration_tests.rs` also drives the compiled binary through
+- `cargo test` — unit tests beside the code, integration tests across
+  `tests/{cli,fuzzy,input}_integration_tests.rs`, doc-tests, plus one
+  `#[ignore]`d benchmark in `tests/bench_filter.rs`. The totals are whatever
+  `cargo test` prints; this file deliberately does not quote them.
+- `cargo test --no-default-features` must also pass: it is the gate that keeps
+  the matcher free of terminal and network dependencies.
+- `tests/cli_integration_tests.rs` drives the compiled binary through
   `CARGO_BIN_EXE_ff`, so `--filter`, exit codes, and flag parsing are covered
   end-to-end without a TTY.
 - `cargo clippy --all-targets -- -D warnings` — must stay clean.
 - `cargo fmt --check` — edition 2024 formatting.
-- `nix build` / `nix flake check` — build plus size budget.
+- `nix build` / `nix flake check` — build plus the size budget (§7). The Nix
+  build sources from git, so a newly created file under `shell/` or `docs/` has
+  to be `git add`ed before the build can see it.
 - Interactive behaviours (raw mode, preview, inline height) are not covered by
   automated tests; verify manually with `ff file.txt`, `ls | ff`, `--height 10`,
   and `-p 'cat'`.

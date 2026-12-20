@@ -3,8 +3,8 @@
 A fuzzy file browser for the terminal. Type to filter, Enter to descend, and
 `ff-nav` figures out what to do with whatever you land on.
 
-It's a second binary next to `ff` rather than a flag on it, which keeps `ff`
-itself under its 1 MiB budget.
+It's a second binary next to `ff` rather than a flag on it, so `ff` stays small
+and pays for none of this.
 
 One process handles the whole walk. Picking a directory swaps the list out in
 place instead of re-running a shell loop, and since it already knows how many
@@ -37,8 +37,11 @@ Make sure `~/.cargo/bin` is on your `PATH`:
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-These are all optional, and `ff-nav` finds them on its own. `ff-nav --tools`
-prints which of them you have and which one each file type would use.
+## Optional tools
+
+`ff-nav` works with nothing but itself installed. These sharpen the preview
+pane, and it finds them on its own — `ff-nav --tools` prints which of them you
+have and which one each file type would use.
 
 | Tool | What you get |
 |---|---|
@@ -271,6 +274,8 @@ back out instead, using the first channel that's available:
 
 ## Implementation notes
 
+Below here is for someone changing `ff-nav` rather than using it.
+
 - Each directory is one call to `run_tui_with_indicators_resumable` with a fresh
   list of items. Nothing is spawned and the terminal isn't torn down in between.
   Both halves of that name are doing work: *resumable* is what carries `C-f` and
@@ -295,9 +300,10 @@ back out instead, using the first channel that's available:
   reader past every deadline. Signalling the group is what makes the timeout
   mean anything.
 - The zipped-document fallback shells to `unzip -p` and strips tags itself
-  rather than taking a zip or XML dependency. Cargo features are per-package,
-  not per-binary, so a crate added for `ff-nav` is linked into `bin/ff` too, and
-  that binary has about six kilobytes of its 1 MiB budget left.
+  rather than taking a zip or XML dependency, and the `preview.toml` parser is
+  hand-rolled for the same reason. Cargo features are per-package, not
+  per-binary, so a crate added for `ff-nav` is linked into `bin/ff` too — see
+  [`ARCHITECTURE.md` §7](ARCHITECTURE.md#7-size-budget).
 - The system opener is spawned, not waited on, so a tmux popup can close without
   hanging around for a GUI app. But a desktop with no handler fails immediately,
   and that used to be thrown away along with its stderr — which looked exactly

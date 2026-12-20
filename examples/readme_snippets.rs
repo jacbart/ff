@@ -1,10 +1,10 @@
-//! Compile-check for the Rust snippets in README.md.
+//! Compile-check for the Rust snippets in docs/LIBRARY.md.
 //!
-//! README is not pulled in as a doctest (no `#![doc = include_str!(...)]`),
+//! That file is not pulled in as a doctest (no `#![doc = include_str!(...)]`),
 //! which is how a `TuiConfig` literal with a missing field survived a release.
-//! Each function below mirrors one README code block; `cargo build --examples`
+//! Each function below mirrors one LIBRARY.md code block; `cargo build --examples`
 //! -- which CI already runs via `clippy --all-targets` -- now fails if one of
-//! them drifts from the API. Keep them in sync with the README.
+//! them drifts from the API. Keep them in sync with docs/LIBRARY.md.
 
 use ff::{
     Color, FuzzyFinderSession, FuzzyFinderWithIndicators, GlobalStatus, ItemIndicator, TuiConfig,
@@ -12,7 +12,7 @@ use ff::{
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// README -> Library Usage -> Basic Session
+/// LIBRARY.md -> Basic session
 async fn basic_session() -> Result<(), Error> {
     let (session, tui_future) = FuzzyFinderSession::new(true);
     let runner = tokio::spawn(tui_future);
@@ -26,7 +26,7 @@ async fn basic_session() -> Result<(), Error> {
     Ok(())
 }
 
-/// README -> Library Usage -> With Per-Item Indicators
+/// LIBRARY.md -> Per-item indicators
 async fn with_indicators() -> Result<(), Error> {
     let (session, tui_future) = FuzzyFinderWithIndicators::new(true);
     let runner = tokio::spawn(tui_future);
@@ -52,7 +52,7 @@ async fn with_indicators() -> Result<(), Error> {
     Ok(())
 }
 
-/// README -> Library Usage -> Available indicators
+/// LIBRARY.md -> Per-item indicators -> Available indicators
 fn indicator_variants() -> Vec<ItemIndicator> {
     vec![
         ItemIndicator::Spinner,
@@ -65,7 +65,7 @@ fn indicator_variants() -> Vec<ItemIndicator> {
     ]
 }
 
-/// README -> Library Usage -> Configuration
+/// LIBRARY.md -> Configuration
 fn configuration() -> TuiConfig {
     TuiConfig {
         fullscreen: false,

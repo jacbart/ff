@@ -1,7 +1,7 @@
 # ff - Fuzzy Finder
 
-A fuzzy-finder toolkit for the terminal: a <1 MiB CLI, a navigator built on it,
-and the library both share.
+A fuzzy-finder toolkit for the terminal: a small, fast CLI, a navigator built on
+it, and the library both share.
 
 ![ff over a directory listing: the box fits its items, typing filters, Esc clears the query, and the selection lands on stdout](docs/demo/ff-basic.gif)
 
@@ -150,130 +150,35 @@ ff accepts input from multiple sources:
 | Esc | Return focus to the list, if the preview has it; otherwise clear the query, then exit |
 | Ctrl+C, Ctrl+Q | Exit without selection |
 
-`Ctrl+U` and `Ctrl+D` scroll by half of *at most 20 lines*, not by half the pane
--- the key handler does not see the configured height, so the step is capped
-rather than proportional (`available_height_for_preview` in `src/tui/events.rs`).
-With the preview focused, `Up`/`Down` scroll it one line at a time.
+`Ctrl+U` and `Ctrl+D` scroll by half of *at most 20 lines* rather than half the
+pane: the key handler does not see the configured height, so the step is capped
+rather than proportional. With the preview focused, `Up`/`Down` scroll it one
+line at a time.
 
-## Library Usage
+## Library usage
 
-ff can also be used as a Rust library for embedding fuzzy selection in your own tools.
+`ff` is also a Rust crate, so you can embed the same picker in your own tool:
 
-Note the default differs from the CLI's: `TuiConfig::default()` is **fullscreen**,
-so `run_tui`, `FuzzyFinderSession::new` and `FuzzyFinderWithIndicators::new` take
-the whole terminal. The CLI starts inline unless given `--fullscreen`. Either way
-`Ctrl+F` switches at runtime; to start inline from the library, build a config as
-in [Configuration](#configuration) below.
-
-### Basic Session
-
-```rust
-use ff::FuzzyFinderSession;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (session, tui_future) = FuzzyFinderSession::new(true);
-    let runner = tokio::spawn(tui_future);
-
-    session.add("apple").await?;
-    session.add("banana").await?;
-    session.add_batch(vec!["cherry", "date"]).await?;
-
-    let result = runner.await??;
-    println!("Selected: {:?}", result);
-    Ok(())
-}
+```bash
+cargo add ff
 ```
 
-### With Per-Item Indicators
-
-For tasks that need status indicators on each item (e.g., showing progress):
-
-```rust
-use ff::{FuzzyFinderWithIndicators, ItemIndicator, GlobalStatus};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (session, tui_future) = FuzzyFinderWithIndicators::new(true);
-    let runner = tokio::spawn(tui_future);
-
-    session.add_with_indicator("task1", ItemIndicator::Spinner).await?;
-    session.add_with_indicator("task2", ItemIndicator::Spinner).await?;
-    session.add("task3").await?;
-
-    session.set_indicator("task1", ItemIndicator::Success).await?;
-    session.set_indicator("task2", ItemIndicator::Error).await?;
-    session.set_global_status(GlobalStatus::Ready(Some("All done!".into()))).await?;
-
-    let result = runner.await??;
-    println!("Selected: {:?}", result);
-    Ok(())
-}
-```
-
-**Available indicators:**
-- `ItemIndicator::Spinner` -- animated spinner
-- `ItemIndicator::Success` -- green checkmark
-- `ItemIndicator::Error` -- red X
-- `ItemIndicator::Warning` -- yellow warning
-- `ItemIndicator::Text(String)` -- custom text
-- `ItemIndicator::ColoredText(String, Color)` -- custom colored text
-- `ItemIndicator::Decorated { .. }` -- a colored glyph, a color for the item text
-  itself, and a dimmed right-aligned trailing column. The trailing column sits
-  outside the matched text, so it can hold metadata the query should not see --
-  this is what gives `ff-nav` its icons, type colors and size/time columns. It is
-  dropped rather than truncated when the pane is too narrow.
-- `ItemIndicator::None` -- no indicator
-
-`Color` is re-exported as `ff::Color`, so building one of these needs no direct
-dependency on crossterm.
-
-### Configuration
-
-```rust
-use ff::{TuiConfig, FuzzyFinderSession};
-
-let config = TuiConfig {
-    fullscreen: false,
-    // A ceiling, not a fixed size: the box shrinks to fit the items once they
-    // have all arrived. See `TuiConfig::calculate_height_for`.
-    height: Some(10),
-    height_percentage: None,
-    show_help_text: true,
-    show_loading_indicator: true,
-    loading_message: Some("Loading...".into()),
-    ready_message: Some("Ready".into()),
-    preview_rules: vec![],
-    preview_auto: false,
-    // `None` for the default `"> "`.
-    prompt: None,
-};
-
-let (session, tui_future) = FuzzyFinderSession::with_config(true, config);
-```
+See [`docs/LIBRARY.md`](docs/LIBRARY.md) for the tour and
+[docs.rs/ff](https://docs.rs/ff) for the reference. The matcher is usable on its
+own with `default-features = false`, which pulls in no dependencies at all.
 
 ## Development
 
-See [`AGENTS.md`](AGENTS.md) for commands and contribution rules, and
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the engine, TUI, and CLI
-fit together.
+See [`AGENTS.md`](AGENTS.md) for the rules and the gates a change has to pass,
+and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the engine, TUI and
+CLI fit together.
 
 ```bash
 nix develop            # pinned toolchain dev shell
 nix build              # ./result/bin/ff
-nix flake check        # build + 1 MiB binary-size budget
+nix flake check        # build + the compiled-size budget
 cargo test             # unit, integration, and doc tests
 ```
-
-The release binary is budgeted at **under 1 MiB**; `scripts/check-size.sh`
-enforces it and fails CI if the budget is exceeded. The budget measures
-`bin/ff` only, so `bin/ff-nav` and the data files in `shell/` do not count
-against it. It is still the reason `ff-nav` shells out to external tools for its
-document previews rather than taking a zip or XML dependency: Cargo features are
-per-package, not per-binary, so a crate added for `ff-nav` is linked into
-`bin/ff` as well. One wrinkle: the Nix build sources from git, so a newly
-created file under `shell/` or `docs/` has to be `git add`ed before `nix build`
-will see it.
 
 ## License
 
