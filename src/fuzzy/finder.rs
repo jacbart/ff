@@ -59,6 +59,11 @@ pub struct FuzzyFinder {
     /// extends it can rescore `results` instead of the whole corpus, because
     /// subsequence matching is monotone: anything matching `ab` matched `a`.
     results_query_lower: String,
+    /// How many items `results` were computed over. The narrowing shortcut
+    /// above is only sound while this equals the corpus size: a batch that
+    /// arrived since has never been scored, so rescoring `results` alone would
+    /// drop it silently.
+    results_corpus_len: usize,
     /// Matched items cloned for `get_filtered_items`; maintained in eager
     /// mode only.
     filtered_items: Vec<String>,
@@ -113,6 +118,7 @@ impl FuzzyFinder {
             sorted_len: 0,
             positions: HashMap::new(),
             results_query_lower: String::new(),
+            results_corpus_len: 0,
             filtered_items: Vec::new(),
             selected_items: std::collections::HashSet::new(),
             cursor_position: 0,
@@ -200,7 +206,13 @@ impl FuzzyFinder {
             // Lean rescan: scores only, unsorted; positions and order are
             // produced on demand by prepare_view.
             let ctx = QueryContext::new(&self.query);
-            let narrow = ctx.lower.starts_with(self.results_query_lower.as_str());
+            // Rescoring `results` instead of the corpus is only valid when they
+            // describe the same corpus. They do not when a batch arrived while
+            // a query change was still pending -- including the very first
+            // batch under a seeded `TuiConfig::initial_query`, where `results`
+            // is empty because there was nothing to score yet.
+            let narrow = self.results_corpus_len == self.stream.items().len()
+                && ctx.lower.starts_with(self.results_query_lower.as_str());
             let scratch = &mut self.scratch;
             let prepared = self.stream.prepared();
             let mut new_results = Vec::new();
@@ -232,6 +244,10 @@ impl FuzzyFinder {
             self.results_query_lower = ctx.lower;
             self.cache_current();
         }
+
+        // Every branch above scored the whole corpus (or restored a cache entry
+        // that did -- `add_items` clears the cache).
+        self.results_corpus_len = self.stream.items().len();
 
         // Adjust cursor position
         if self.cursor_position >= self.results.len() {
@@ -354,6 +370,10 @@ impl FuzzyFinder {
         // batches costs O(N·B) merge moves of Copy records instead of B full
         // rescans with per-match clones.
         let total = self.stream.items().len();
+        // Every path from here scores the batch, so `results` describe the
+        // whole corpus by the time this returns -- even the one where nothing
+        // in the batch matched.
+        self.results_corpus_len = total;
         if self.query.is_empty() {
             for idx in old_len..total {
                 if !self.stream.item(idx).is_empty() {

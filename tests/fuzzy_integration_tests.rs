@@ -596,6 +596,47 @@ async fn incremental_ingest_equals_from_scratch_refilter() {
     assert_lean_matches_eager(&mut streamed, &eager, "streamed ingest").await;
 }
 
+/// A query set before the first item arrives, as `TuiConfig::initial_query`
+/// does. The refilter it defers runs with `results` still empty, so the
+/// narrowing shortcut -- "a longer query can only match what already matched"
+/// -- would conclude that nothing matches anything.
+#[tokio::test]
+async fn a_query_seeded_before_ingest_still_matches() {
+    let items = mixed_corpus(4000);
+
+    let mut seeded = FuzzyFinder::new_lean(false);
+    seeded.set_query("ab".to_string()).await;
+    for chunk in items.chunks(333) {
+        seeded.add_items(chunk.to_vec()).await;
+    }
+
+    let mut eager = FuzzyFinder::with_items_async(items, false).await;
+    eager.set_query("ab".to_string()).await;
+
+    assert_lean_matches_eager(&mut seeded, &eager, "query seeded before ingest").await;
+}
+
+/// The same hazard mid-stream: typing while a batch is in flight leaves the
+/// query change pending, and the batch that lands before the refilter has never
+/// been scored.
+#[tokio::test]
+async fn a_batch_arriving_during_a_pending_query_change_is_scored() {
+    let items = mixed_corpus(4000);
+    let (first, rest) = items.split_at(1000);
+
+    let mut streamed = FuzzyFinder::new_lean(false);
+    streamed.add_items(first.to_vec()).await;
+    // No `ensure_filtered` here: the refilter is still pending when the next
+    // batch lands, which is the window the TUI actually hits.
+    streamed.set_query("ab".to_string()).await;
+    streamed.add_items(rest.to_vec()).await;
+
+    let mut eager = FuzzyFinder::with_items_async(items.clone(), false).await;
+    eager.set_query("ab".to_string()).await;
+
+    assert_lean_matches_eager(&mut streamed, &eager, "ingest mid-query-change").await;
+}
+
 #[tokio::test]
 async fn incremental_ingest_with_empty_query_appends() {
     let mut lean = FuzzyFinder::new_lean(false);
