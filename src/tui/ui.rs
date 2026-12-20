@@ -426,7 +426,7 @@ async fn run_event_loop(
     let mut screen_buffer = ScreenBuffer::new(term_width, anchor_height);
     let mut last_tui_height = anchor_height;
 
-    loop {
+    'main: loop {
         // Drain incoming items and commands
         if !receiver_exhausted {
             let mut batch_count = 0;
@@ -738,115 +738,129 @@ async fn run_event_loop(
 
         // Handle input with timeout to allow stream processing
         if event::poll(std::time::Duration::from_millis(50))? {
-            match event::read()? {
-                Event::Resize(_, new_height) => {
-                    if !config.fullscreen && inline_anchored {
-                        // The reflow may have moved our rows or pushed the
-                        // anchor off the bottom edge. Wipe what is left and
-                        // re-anchor at the new size, the same way leaving
-                        // fullscreen does.
-                        original_cursor.1 = original_cursor.1.min(new_height.saturating_sub(1));
-                        clear_inline_rows(&mut stdout, original_cursor.1, anchor_height)?;
-                        anchor_height = config.max_height(new_height);
-                        original_cursor = anchor_inline(
-                            &mut stdout,
-                            anchor_height,
-                            new_height,
-                            reserve_rows,
-                            original_cursor,
-                        )?;
-                    }
-                    // Repaint from scratch; nothing of ours sits below the
-                    // fresh anchor, so the shrink-clear path stays quiet.
-                    last_tui_height = 0;
-                    needs_redraw = true;
-                }
-                Event::Key(key_event) => {
-                    let prev_cursor = fuzzy_finder.get_cursor_position();
-                    let prev_visible = preview_state.visible;
-                    match events::handle_async_key_event(
-                        &key_event,
-                        &mut fuzzy_finder,
-                        &mut preview_state,
-                    )
-                    .await
-                    {
-                        Action::Continue => {
-                            needs_redraw = true;
-                            // Trigger preview update on cursor move or visibility change
-                            if fuzzy_finder.get_cursor_position() != prev_cursor
-                                || preview_state.visible != prev_visible
-                            {
-                                maybe_update_preview(
-                                    &fuzzy_finder,
-                                    &mut preview_state,
-                                    config,
-                                    &preview_tx,
-                                    &mut preview_task,
-                                );
-                            }
-                            continue;
+            let prev_cursor = fuzzy_finder.get_cursor_position();
+            let prev_visible = preview_state.visible;
+            let mut key_handled = false;
+            // Drain everything already queued before repainting: a paste or a
+            // held-down key costs one frame instead of one frame per event.
+            loop {
+                match event::read()? {
+                    Event::Resize(_, new_height) => {
+                        if !config.fullscreen && inline_anchored {
+                            // The reflow may have moved our rows or pushed the
+                            // anchor off the bottom edge. Wipe what is left and
+                            // re-anchor at the new size, the same way leaving
+                            // fullscreen does.
+                            original_cursor.1 = original_cursor.1.min(new_height.saturating_sub(1));
+                            clear_inline_rows(&mut stdout, original_cursor.1, anchor_height)?;
+                            anchor_height = config.max_height(new_height);
+                            original_cursor = anchor_inline(
+                                &mut stdout,
+                                anchor_height,
+                                new_height,
+                                reserve_rows,
+                                original_cursor,
+                            )?;
                         }
-                        Action::ToggleFullscreen => {
-                            config.fullscreen = !config.fullscreen;
-                            if config.fullscreen {
-                                // The alternate screen saves the main screen, inline box
-                                // and all, and restores it when we leave.
-                                execute!(
-                                    &mut stdout,
-                                    crossterm::terminal::EnterAlternateScreen,
-                                    Clear(ClearType::All),
-                                    Hide
-                                )?;
-                            } else {
-                                execute!(&mut stdout, crossterm::terminal::LeaveAlternateScreen)?;
-                                if inline_anchored {
-                                    // What comes back is the box as it was before the
-                                    // switch. Wipe it before re-anchoring, or a shorter
-                                    // box leaves the old one's tail on screen.
-                                    clear_inline_rows(
+                        // Repaint from scratch; nothing of ours sits below the
+                        // fresh anchor, so the shrink-clear path stays quiet.
+                        last_tui_height = 0;
+                        needs_redraw = true;
+                    }
+                    Event::Key(key_event) => {
+                        match events::handle_async_key_event(
+                            &key_event,
+                            &mut fuzzy_finder,
+                            &mut preview_state,
+                        )
+                        .await
+                        {
+                            Action::Continue => key_handled = true,
+                            Action::ToggleFullscreen => {
+                                config.fullscreen = !config.fullscreen;
+                                if config.fullscreen {
+                                    // The alternate screen saves the main screen, inline box
+                                    // and all, and restores it when we leave.
+                                    execute!(
                                         &mut stdout,
-                                        original_cursor.1,
-                                        anchor_height,
+                                        crossterm::terminal::EnterAlternateScreen,
+                                        Clear(ClearType::All),
+                                        Hide
                                     )?;
                                 } else {
-                                    // A session that started fullscreen never asked
-                                    // where the cursor was. Ask now — the restored main
-                                    // screen has it back where the shell left it —
-                                    // rather than anchoring at row 0 and painting over
-                                    // the scrollback.
-                                    match layout::cursor_position() {
-                                        Ok(pos) => original_cursor = pos,
-                                        Err(_) => reserve_rows = true,
+                                    execute!(
+                                        &mut stdout,
+                                        crossterm::terminal::LeaveAlternateScreen
+                                    )?;
+                                    if inline_anchored {
+                                        // What comes back is the box as it was before the
+                                        // switch. Wipe it before re-anchoring, or a shorter
+                                        // box leaves the old one's tail on screen.
+                                        clear_inline_rows(
+                                            &mut stdout,
+                                            original_cursor.1,
+                                            anchor_height,
+                                        )?;
+                                    } else {
+                                        // A session that started fullscreen never asked
+                                        // where the cursor was. Ask now — the restored main
+                                        // screen has it back where the shell left it —
+                                        // rather than anchoring at row 0 and painting over
+                                        // the scrollback.
+                                        match layout::cursor_position() {
+                                            Ok(pos) => original_cursor = pos,
+                                            Err(_) => reserve_rows = true,
+                                        }
                                     }
+                                    // The terminal may have been resized while we were away;
+                                    // nothing else refreshes the anchor.
+                                    let term_height = size()?.1;
+                                    anchor_height = config.max_height(term_height);
+                                    original_cursor = anchor_inline(
+                                        &mut stdout,
+                                        anchor_height,
+                                        term_height,
+                                        reserve_rows,
+                                        original_cursor,
+                                    )?;
+                                    inline_anchored = true;
                                 }
-                                // The terminal may have been resized while we were away;
-                                // nothing else refreshes the anchor.
-                                let term_height = size()?.1;
-                                anchor_height = config.max_height(term_height);
-                                original_cursor = anchor_inline(
-                                    &mut stdout,
-                                    anchor_height,
-                                    term_height,
-                                    reserve_rows,
-                                    original_cursor,
-                                )?;
-                                inline_anchored = true;
+                                // Nothing of ours sits below the new anchor, so the
+                                // shrink-clear path has nothing to do on the next frame.
+                                last_tui_height = 0;
+                                needs_redraw = true;
+                                // Any still-queued events stay queued for the
+                                // next poll; the screens just changed under them.
+                                continue 'main;
                             }
-                            // Nothing of ours sits below the new anchor, so the
-                            // shrink-clear path has nothing to do on the next frame.
-                            last_tui_height = 0;
-                            needs_redraw = true;
-                            continue;
-                        }
-                        Action::Exit => break,
-                        Action::Select(items) => {
-                            selected_items = items;
-                            break;
+                            Action::Exit => break 'main,
+                            Action::Select(items) => {
+                                selected_items = items;
+                                break 'main;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
+                if !event::poll(std::time::Duration::ZERO)? {
+                    break;
+                }
+            }
+            if key_handled {
+                needs_redraw = true;
+                // Trigger preview update on cursor move or visibility change
+                if fuzzy_finder.get_cursor_position() != prev_cursor
+                    || preview_state.visible != prev_visible
+                {
+                    maybe_update_preview(
+                        &fuzzy_finder,
+                        &mut preview_state,
+                        config,
+                        &preview_tx,
+                        &mut preview_task,
+                    );
+                }
+                continue;
             }
         }
 

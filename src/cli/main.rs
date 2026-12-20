@@ -7,7 +7,10 @@ use crate::cli::tty::check_tty_requirements;
 use crate::fuzzy::FuzzyFinder;
 use crate::get_build_info;
 use crate::help;
-use crate::input::{read_input, read_piped_stdin, reopen_stdin_from_tty, send_input_to_channel};
+use crate::input::{
+    read_input, read_piped_stdin, reopen_stdin_from_tty, send_input_to_channel, stream_piped_stdin,
+    take_piped_stdin,
+};
 use crate::tui::TuiConfig;
 use crate::tui::ui::{create_items_channel, run_tui_with_config};
 
@@ -118,15 +121,15 @@ fn print_item(
 fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     validate_tty_requirements()?;
 
-    // Piped input is consumed before the TUI starts; stdin is then reopened from
-    // /dev/tty so key events can be read.
-    let stdin_items = if matches!(input, InputSpec::Stdin) {
-        let items = read_piped_stdin().map_err(boxed_error)?;
-        if items.is_empty() {
+    // Piped input streams in while the TUI runs: the pipe fd is duplicated
+    // aside and stdin reopened from /dev/tty up front, so key events work from
+    // the first moment and `find / | ff` shows paths as they arrive.
+    let stdin_pipe = if matches!(input, InputSpec::Stdin) {
+        let Some(pipe) = take_piped_stdin() else {
             return Err(boxed_error("No items provided via stdin"));
-        }
+        };
         reopen_stdin_from_tty().map_err(boxed_error)?;
-        Some(items)
+        Some(pipe)
     } else {
         None
     };
@@ -142,12 +145,9 @@ fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::err
 
         match input {
             InputSpec::Stdin => {
-                let items = stdin_items.unwrap_or_default();
-                tokio::spawn(async move {
-                    for item in items {
-                        let _ = sender.send(item).await;
-                    }
-                });
+                if let Some(pipe) = stdin_pipe {
+                    stream_piped_stdin(pipe, sender);
+                }
             }
             InputSpec::Source(source) => {
                 tokio::spawn(async move {

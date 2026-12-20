@@ -62,6 +62,46 @@ pub fn read_piped_stdin() -> Result<Vec<String>, String> {
     process_stdin_content(&input)
 }
 
+/// Take the piped stdin away so it can be streamed from a thread.
+///
+/// Duplicates fd 0 and returns it as a `File`; the caller then points fd 0 at
+/// `/dev/tty` (`reopen_stdin_from_tty`) so crossterm has a terminal while the
+/// pipe is still being read in the background. Returns `None` when stdin is a
+/// terminal, i.e. when there is no pipe to stream.
+#[cfg(unix)]
+pub fn take_piped_stdin() -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
+    if fd == -1 {
+        return None;
+    }
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Stream lines from a stolen stdin pipe into the items channel.
+///
+/// Runs on a plain thread with `blocking_send`, so `find / | ff` shows the
+/// first paths immediately instead of after `find` exits, and a full channel
+/// parks the thread rather than the runtime. Dropping the sender on EOF is
+/// what flips the TUI's status from Loading to Ready.
+pub fn stream_piped_stdin(pipe: std::fs::File, sender: mpsc::Sender<String>) {
+    use std::io::{BufRead, BufReader};
+
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && sender.blocking_send(trimmed.to_string()).is_err() {
+                break; // TUI dismissed while the producer was still writing
+            }
+        }
+    });
+}
+
 /// Reopen stdin from /dev/tty so crossterm can read keyboard events
 /// after piped stdin has been consumed.
 ///
@@ -330,6 +370,26 @@ mod tests {
         assert!(result.is_ok());
         let items = result.unwrap();
         assert_eq!(items, vec!["nonexistent_file.txt"]);
+    }
+
+    #[tokio::test]
+    async fn stream_piped_stdin_streams_trimmed_lines_and_closes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut pipe = tempfile::tempfile().unwrap();
+        writeln!(pipe, "alpha\n  beta  \n\ngamma").unwrap();
+        pipe.seek(SeekFrom::Start(0)).unwrap();
+
+        // Capacity 1 forces the feeder thread to park on blocking_send, the
+        // same back-pressure a full items channel applies.
+        let (tx, mut rx) = mpsc::channel(1);
+        stream_piped_stdin(pipe, tx);
+
+        let mut items = Vec::new();
+        while let Some(item) = rx.recv().await {
+            items.push(item);
+        }
+        assert_eq!(items, vec!["alpha", "beta", "gamma"]);
     }
 
     #[tokio::test]
