@@ -219,9 +219,16 @@ something readable when they are missing.
 |---|---|
 | `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
 | `chafa` or `viu` | images rendered in the preview pane instead of a one-line description |
+| `pdftotext` or `mutool` | text out of PDFs and epubs |
+| `pandoc` and friends | nicer text out of Word, spreadsheet and OpenDocument files |
 | `nvim` / `vim` / `vi` / `nano`, or any `$EDITOR` | the editor that opens for text files |
 | `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs and archives |
 | A Nerd Font | the per-type icons; without one, pass `--no-icons` |
 
-See [`ff-nav.md`](ff-nav.md) for how previews, icons and the "cd here" fallback
-chain actually work.
+Run `ff-nav --tools` to see which of these you have and which one each file type
+would actually use. Every type has a fallback that needs nothing installed, so
+none of this is required.
+
+See [`ff-nav.md`](ff-nav.md) for the full preview cascades, how to override them
+from `~/.config/ff-nav/preview.toml`, and how icons and the "cd here" fallback
+chain work.

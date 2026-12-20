@@ -31,7 +31,7 @@ nix build                   # builds ./result/bin/ff
 nix flake check             # build + 1 MiB binary-size check
 nix fmt                     # nixfmt-tree
 
-cargo test                  # 303 tests (unit + integration + doc-tests)
+cargo test                  # 319 tests (unit + integration + doc-tests)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo build --release && ./scripts/check-size.sh target/release/ff
@@ -76,7 +76,8 @@ src/tests.rs       tests that must survive --no-default-features
 build.rs           vergen build metadata, read back by get_build_info
 tests/             integration tests (cli / fuzzy / input) + bench_filter
 shell/             sourceable shell + tmux integrations (zsh, bash, fish, nu)
-docs/              architecture notes, ff-nav guide, workflow guide
+docs/              architecture notes, ff-nav guide, workflow guide,
+                   preview.example.toml (ff-nav's preview cascades, written out)
 docs/demo/         vhs tapes + the GIFs they render (common.tape is shared,
                    demo-env.sh builds the recording sandbox)
 scripts/           release.sh, check-size.sh, record-demos.sh
@@ -110,13 +111,14 @@ that is the point, so do not "fix" it by widening a feature.
    They are parallel vectors; update all three together.
 5. **Restore terminal state on every exit path** (alternate screen, inline rows,
    cursor, raw mode).
-6. **Keep `unsafe` out of new code.** There are exactly three sanctioned sites,
-   all of them plain FFI into `libc`: the `dup2` in `input.rs` that reopens
-   `/dev/tty` after piped stdin is consumed, the fd swap in
+6. **Keep `unsafe` out of new code.** There are sanctioned sites in exactly
+   three files, all of them plain FFI into `libc`: the `dup2` in `input.rs` that
+   reopens `/dev/tty` after piped stdin is consumed, the fd swap in
    `tui/layout.rs::cursor_position` that keeps `ESC[6n` off the caller's stdout,
-   and `ff_nav.rs`'s `localtime_r` + `TIOCGWINSZ` calls. Do not add a fourth —
-   and in tests in particular, inject a lookup rather than reaching for
-   `env::set_var`, which is `unsafe` in edition 2024 (see `pick_editor`).
+   and `ff_nav.rs`'s `localtime_r`, `TIOCGWINSZ` and `kill(-pgid)` calls. Do not
+   add a fourth file — and in tests in particular, inject a lookup rather than
+   reaching for `env::set_var`, which is `unsafe` in edition 2024 (see
+   `pick_editor`).
 7. **Edition 2024 match ergonomics.** Do not write `ref`/`&` inside a pattern
    that is already implicitly borrowing; bind and then borrow (`as_deref()` is
    usually cleanest).
@@ -140,6 +142,13 @@ that is the point, so do not "fix" it by widening a feature.
   API — a `TuiConfig` literal with a missing field shipped once because nothing
   compiled it. If you change a public signature or add a `TuiConfig` field,
   update the README block *and* that example together.
+- `ff-nav`'s preview cascades are tables of external commands, so the tests
+  cover the parts that are decidable without the tools: classification,
+  template expansion, config parsing, the XML/hex extractors, and candidate
+  ordering with `on_path` injected. A new cascade entry needs its command tried
+  by hand — and `ff-nav --tools` is the fastest way to see what resolved.
+  `docs/preview.example.toml` is a shipped file that this binary parses, so it
+  must stay valid: `FF_NAV_CONFIG=docs/preview.example.toml ff-nav --tools`.
 - The files in `shell/` have no Rust test. Syntax-check them with their own
   interpreters (`zsh -n`, `bash -n`, `fish --no-execute`, `nu --commands
   'source …'`, `tmux source-file`) and smoke-test the widgets by hand.

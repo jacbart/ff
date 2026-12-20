@@ -4,7 +4,7 @@
 embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 
 - **Goal:** a fast, small (`< 1 MiB` compiled) `fzf` alternative.
-- **Scale:** ~9.3k lines across 21 Rust files under `src/` (~10.3k / 26 counting `build.rs` and `tests/`).
+- **Scale:** ~10.6k lines across 21 Rust files under `src/` (~11.7k / 26 counting `build.rs` and `tests/`).
 - **Runtime:** Tokio multi-thread runtime, `crossterm` for terminal control.
 
 ---
@@ -14,7 +14,7 @@ embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 | Path | Responsibility |
 |---|---|
 | `src/bin/ff.rs` | Binary entry point; delegates to `ff::cli_main()`. |
-| `src/bin/ff_nav.rs` | Fuzzy file navigator: directory listing, entry classification (icon/color/stat), preview dispatch, open/`cd` actions. Owns no drawing. |
+| `src/bin/ff_nav.rs` | Fuzzy file navigator: directory listing, entry classification (icon/color/stat), preview cascades (tool tables, the `preview.toml` parser, the built-in document/hex extractors), open/`cd` actions. Owns no drawing. |
 | `src/lib.rs` | Public API surface, session handles, build info. |
 | `src/cli/planner.rs` | Pure argv → `CliAction` planning (no I/O). |
 | `src/cli/main.rs` | Executes a `CliAction`: reads input, runs the TUI, prints results. |
@@ -35,6 +35,7 @@ embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 | `src/tests.rs` | Tests that must survive `--no-default-features`. |
 | `build.rs` | `vergen` build metadata, read back by `get_build_info`. |
 | `shell/` | Sourceable shell and tmux integrations (not Rust) — see [`WORKFLOW.md`](WORKFLOW.md). |
+| `docs/preview.example.toml` | The built-in preview cascades written out as a config file; installed alongside `shell/` into `$out/share/ff`. |
 
 Dependency direction is strictly one-way: `bin → cli → tui → fuzzy`, with `input`
 used by `cli` and `tui`-adjacent helpers. `fuzzy` never depends on `tui`.
@@ -254,11 +255,12 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   inside `sel=$(list | ff)`. Size falls back to `stty size -F /dev/stderr`
   (`layout::get_terminal_size_from_stderr`).
 - In stdin-pipeline mode, fd 0 is replaced with `/dev/tty` via `libc::dup2`
-  so `crossterm` can read keys after the pipe is consumed. That is one of three
-  `unsafe` sites in the tree; the others are the fd swap in
-  `layout::cursor_position` just above, and `ff-nav`'s `libc::localtime_r` and
-  `TIOCGWINSZ` calls. All of them are FFI into `libc` and nothing else — see
-  hard rule 6 in [`AGENTS.md`](../AGENTS.md).
+  so `crossterm` can read keys after the pipe is consumed. `unsafe` appears in
+  exactly three files: here, the fd swap in `layout::cursor_position` just
+  above, and `ff-nav`'s `libc::localtime_r`, `TIOCGWINSZ` and `kill(-pgid)`
+  calls — the last of which is how a wedged preview candidate's whole process
+  group is reaped. All of them are FFI into `libc` and nothing else — see hard
+  rule 6 in [`AGENTS.md`](../AGENTS.md).
 
 ---
 
@@ -363,7 +365,7 @@ The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
 
 ## 9. Testing
 
-- `cargo test` — 303 tests: 230 unit (209 in the library, 21 in `ff-nav`),
+- `cargo test` — 319 tests: 246 unit (209 in the library, 37 in `ff-nav`),
   65 integration across `tests/{cli,fuzzy,input}_integration_tests.rs` (plus one
   `#[ignore]`d benchmark in `tests/bench_filter.rs`),
   8 doc-tests.

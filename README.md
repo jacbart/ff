@@ -19,7 +19,9 @@ nix build
 ```
 
 This installs two binaries: `ff`, the fuzzy finder, and `ff-nav`, a fuzzy file
-navigator with icons, type colors and size/time columns -- see
+navigator with icons, type colors and size/time columns. Its preview pane reads
+PDFs, Word documents, spreadsheets, archives and more, through whichever tools
+you have installed -- `ff-nav --tools` says which. See
 [`docs/ff-nav.md`](docs/ff-nav.md).
 
 To get the two keys the author actually uses -- `C-f` to navigate and open,
@@ -266,8 +268,12 @@ cargo test             # unit, integration, and doc tests
 The release binary is budgeted at **under 1 MiB**; `scripts/check-size.sh`
 enforces it and fails CI if the budget is exceeded. The budget measures
 `bin/ff` only, so `bin/ff-nav` and the data files in `shell/` do not count
-against it. One wrinkle: the Nix build sources from git, so a newly created file
-under `shell/` has to be `git add`ed before `nix build` will see it.
+against it. It is still the reason `ff-nav` shells out to external tools for its
+document previews rather than taking a zip or XML dependency: Cargo features are
+per-package, not per-binary, so a crate added for `ff-nav` is linked into
+`bin/ff` as well. One wrinkle: the Nix build sources from git, so a newly
+created file under `shell/` or `docs/` has to be `git add`ed before `nix build`
+will see it.
 
 ## License
 

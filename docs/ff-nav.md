@@ -37,14 +37,29 @@ Make sure `~/.cargo/bin` is on your `PATH`:
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-These are all optional, and `ff-nav` finds them on its own:
+These are all optional, and `ff-nav` finds them on its own. `ff-nav --tools`
+prints which of them you have and which one each file type would use.
 
 | Tool | What you get |
 |---|---|
 | `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
 | `chafa` or `viu` | images rendered in the preview pane instead of a one-line description |
+| `pdftotext` (poppler) or `mutool` (mupdf) | text out of PDFs; `mutool` also reads epub |
+| `pdftoppm` + a renderer | page one of a *scanned* PDF, drawn as a picture |
+| `pandoc`, `docx2txt`, `odt2txt`, `catdoc` | nicer text out of Word and OpenDocument files than the built-in extractor manages |
+| `xlsx2csv`, `ssconvert`, `in2csv` | a spreadsheet as rows rather than as its string table |
+| `glow` or `mdcat` | rendered Markdown instead of highlighted source |
+| `csvlook` or `column` | CSV and TSV lined up in columns |
+| `mediainfo` or `ffprobe` | codec, duration and bitrate for audio and video |
+| `hexyl` or `xxd` | a prettier hex dump than the built-in one |
+| `unzip`, `tar`, `7z`, `unrar` | archive contents listed |
 | `nvim` / `vim` / `vi` / `nano`, or any `$EDITOR` | the editor that opens for text files |
 | `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs, archives |
+
+None of it is required. Everything has a built-in fallback that needs nothing
+installed, and the only one with a dependency at all — document text, which
+shells out to `unzip` — needs the one extractor that is on every Unix including
+macOS. See [Previews](#previews).
 
 ## Usage
 
@@ -59,6 +74,7 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 | `--stat` / `--no-stat` | Right-aligned size and modified time (default: on) |
 | `--fullscreen` / `--no-fullscreen` | Start in fullscreen; `C-f` still toggles (default: inline) |
 | `--preview-auto` / `--no-preview-auto` | Start with the preview pane open; `C-p` still toggles (default: hidden) |
+| `--tools` | List the preview tools per file type: which are installed, and which one would run |
 | `-h`, `--help` | Usage |
 | `-V`, `--version` | Version |
 
@@ -94,8 +110,8 @@ bytes rather than trusting the extension. A NUL byte, invalid UTF-8, or more tha
 Every row gets an icon, a color for what the entry is, and a size and modified
 time pinned to the right edge. The colors follow the same habits as `LS_COLORS`:
 directories blue and bold, symlinks cyan, executables green and bold, media
-magenta, archives red, everything else left alone in the terminal's own
-foreground. Directories show `-` instead of a size, since the number you'd get is
+magenta, archives red, documents yellow, everything else left alone in the
+terminal's own foreground. Directories show `-` instead of a size, since the number you'd get is
 the size of the directory entry itself and tells you nothing. `..` and `.` get no
 columns at all.
 
@@ -117,24 +133,104 @@ stay lined up either way.
 ## Previews
 
 `C-p` opens a pane on the right. Directories list their contents with the same
-icons and colors as the main list, text files go through `bat` if you have it,
-and anything else gets a one-line description of what it is and how big.
+icons and colors as the main list. Everything else goes through a **cascade**:
+an ordered list of commands for that file type, of which the first one that is
+installed *and* produces output wins. If none does, a built-in fallback that
+needs nothing installed has the last word.
 
-Images are rendered in place if `chafa` or `viu` is installed — `chafa` first if
-both are. It has to be a renderer that draws with text and ANSI colors, because
-the pane parses what it gets into its own cell buffer: the kitty and iTerm2
-graphics protocols would arrive as stripped noise rather than a picture, so
-`chafa`'s symbol mode and `viu`'s half-blocks are what work here.
+`ff-nav --tools` is the readout:
 
-Size is worked out from the terminal, on the assumption that the pane is roughly
-half of it. If you want something else, set `FF_NAV_IMAGE_CMD` to a command of
-your own and size it yourself — the file path gets appended:
-
-```bash
-export FF_NAV_IMAGE_CMD='chafa --format=symbols --size=50x25 --dither=ordered'
+```
+$ ff-nav --tools
+pdf            pdftotext ✓  mutool ✓  pdftoppm+chafa ✓   -> pdftotext
+docx           pandoc ✗  docx2txt ✗                      -> built-in (unzip)
+markdown       glow ✗  mdcat ✗  bat ✓                    -> bat
+binary         hexyl ✗  xxd ✗                            -> built-in (hex dump)
 ```
 
-If the renderer fails or isn't there, you get the one-line description instead.
+### What runs for what
+
+| File type | Tried, in order | If none of them is there |
+|---|---|---|
+| text, code | `bat` | plain text with line numbers |
+| markdown | `glow`, `mdcat`, `bat` | plain text with line numbers |
+| json | `bat`, `jq` | plain text with line numbers |
+| csv, tsv | `csvlook`, `column`, `bat` | plain text with line numbers |
+| pdf | `pdftotext`, `mutool`, then page one as a picture | `pdf file, 2.4M` |
+| docx | `pandoc`, `docx2txt` | the document's own text, via `unzip` |
+| doc, rtf | `catdoc`; `unrtf`, `pandoc` | `doc file, 84K` |
+| xlsx | `xlsx2csv`, `ssconvert`, `in2csv` | sheet names and the string table, via `unzip` |
+| xls | `xls2csv` | `xls file, 22K` |
+| pptx | — | the slides' own text, via `unzip` |
+| ppt | `catppt` | `ppt file, 1.1M` |
+| odt, ods, odp | `odt2txt`, `pandoc` | the document's own text, via `unzip` |
+| epub | `mutool`, `pandoc` | `epub file, 812K` |
+| zip, tar, 7z, rar | `unzip -l`, `tar -tvf`, `7z l`, `unrar l` | `zip file, 4.3M` |
+| audio, video | `mediainfo`, `ffprobe` | `mkv file, 1.2G` |
+| sqlite | `sqlite3 .schema` | `db file, 96K` |
+| images | `chafa`, `viu` | `png file, 240K` |
+| anything binary | `hexyl`, `xxd` | a built-in hex dump |
+
+A few notes on the choices:
+
+- **Everything is page- or row-limited.** A 600-page book costs the same as a
+  one-pager. `ff` runs a preview on every cursor move and kills it after five
+  seconds; `ff-nav` gives each command 1.5 of those before moving on, so a
+  wedged converter costs you a pause rather than a blank pane. That is also why
+  `libreoffice --convert-to` is not in any cascade: its cold start alone would
+  eat the budget.
+- **Documents work with nothing installed.** The zipped formats — docx, xlsx,
+  pptx, odt, ods, odp — are zip containers full of XML, so the fallback reads
+  the relevant part with `unzip -p` and pulls the words out of it. It is not as
+  good as `pandoc`, and a spreadsheet comes out as its sheet names and string
+  table rather than a grid, but it is there on a bare machine. The pre-XML
+  formats (`.doc`, `.xls`, `.ppt`) are not containers, so they genuinely need
+  `catdoc` or a sibling.
+- **A scanned PDF falls through to a picture.** It has no text layer, so every
+  extractor succeeds and returns whitespace; `ff-nav` treats that as a miss and
+  renders page one with `pdftoppm` instead.
+- **Image renderers have to draw with text and ANSI colors.** The pane parses
+  what it gets into its own cell buffer, so the kitty and iTerm2 graphics
+  protocols arrive as stripped noise rather than a picture. `chafa`'s symbol
+  mode and `viu`'s half-blocks are what work here. Size is worked out from the
+  terminal, assuming the pane is roughly half of it.
+
+### Changing what runs
+
+Write a `~/.config/ff-nav/preview.toml`:
+
+```toml
+[pdf]
+cmds = ["pdftotext -l 3 -layout {} -"]
+
+[docx]
+cmds = ["pandoc -t plain {}"]
+
+[log]
+cmds = ["tail -n {lines} {} | bat --color=always -l log"]
+```
+
+A section is keyed by extension and **replaces** the built-in cascade for it;
+its commands are tried in order. If they all miss, the built-in fallback still
+runs, so a command with a typo in it degrades the preview rather than blanking
+it. A file that does not parse is reported on the first line of the pane, with
+the line number, and the built-ins are used.
+
+| Placeholder | Expands to |
+|---|---|
+| `{}` | the file, quoted for the shell. Without it the path is appended. |
+| `{cols}`, `{rows}` | the preview pane's width and height |
+| `{lines}` | how many lines of a file to show (200) |
+
+Each command runs through `sh -c`, so pipes and redirections work. Output is
+captured rather than streamed, which is what lets a failure fall through to the
+next command without leaving half a render in the pane, and each one runs in its
+own process group so a wedged pipeline is killed whole rather than orphaned.
+
+[`preview.example.toml`](preview.example.toml) is the whole built-in table
+written out, ready to copy and edit. `$FF_NAV_CONFIG` points somewhere else;
+`$FF_NAV_IMAGE_CMD` still overrides images specifically, and still wins over
+the config file.
 
 ## Shell integration
 
@@ -170,7 +266,8 @@ back out instead, using the first channel that's available:
 | `FF_NAV_STAT` | `0`, `false` or `no` turns the size/time column off |
 | `FF_NAV_FULLSCREEN` | `1`, `true` or `yes` starts fullscreen, same as `--fullscreen` |
 | `FF_NAV_PREVIEW` | `1`, `true` or `yes` starts with the pane open, same as `--preview-auto` |
-| `FF_NAV_IMAGE_CMD` | command to render images with; the path is appended. Overrides the `chafa`/`viu` autodetection |
+| `FF_NAV_CONFIG` | preview command overrides (default: `~/.config/ff-nav/preview.toml`, or `$XDG_CONFIG_HOME/ff-nav/preview.toml`) |
+| `FF_NAV_IMAGE_CMD` | command to render images with; the path is appended. Overrides the `chafa`/`viu` autodetection, and the config file |
 
 ## Implementation notes
 
@@ -186,6 +283,21 @@ back out instead, using the first channel that's available:
   in the template so the item name `ff` appends stays positional even if it
   starts with a dash, and the icon flag tags along so a directory preview matches
   the list it's previewing.
+- A preview candidate is captured, not streamed, and judged on three things at
+  once: it exited 0, it wrote something, and it finished inside 1.5 seconds. All
+  three failures are the same event — a miss — which is what makes a cascade
+  expressible as a list rather than a tree of special cases. The one exception
+  is a PDF that extracts to pure whitespace, which is a scan, and is treated as
+  a miss so the page-one render gets its turn.
+- Each candidate runs in its own process group. `sh` forks for anything it
+  cannot exec directly, so killing the shell alone leaves a pipeline's children
+  running — still holding the write end of the pipe, which would block the
+  reader past every deadline. Signalling the group is what makes the timeout
+  mean anything.
+- The zipped-document fallback shells to `unzip -p` and strips tags itself
+  rather than taking a zip or XML dependency. Cargo features are per-package,
+  not per-binary, so a crate added for `ff-nav` is linked into `bin/ff` too, and
+  that binary has about six kilobytes of its 1 MiB budget left.
 - The system opener is spawned, not waited on, so a tmux popup can close without
   hanging around for a GUI app. But a desktop with no handler fails immediately,
   and that used to be thrown away along with its stderr — which looked exactly
