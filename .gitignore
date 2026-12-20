@@ -17,3 +17,6 @@ result*
 
 **/book
 coverage
+
+# codebase-memory index artifact (~1.6 MB, rewritten on every re-index)
+/.codebase-memory/

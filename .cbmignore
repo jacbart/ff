@@ -1,0 +1,15 @@
+# Paths codebase-memory-mcp should not index. Root-level only; gitignore
+# syntax; applied at file-discovery time.
+#
+# The built-in skip list already covers .git, target, .direnv and the demo
+# GIFs (ignored-suffix), so this file only names the three things that were
+# getting indexed and should not be. Check the `excluded` block of an
+# index_repository response after changing it.
+
+# Release prose. git-cliff restates every feature in the codebase here, in
+# different words, so it competes with the source it describes for retrieval.
+/CHANGELOG.md
+
+# vhs recording scripts and the sandbox they build. Not the product, and
+# regenerating the GIFs is a manual job (see AGENTS.md).
+/docs/demo/
