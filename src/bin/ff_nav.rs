@@ -11,7 +11,8 @@
 //!
 //! `..` goes up, `.` is "cd here", a directory descends, an executable file
 //! asks (execute / open in the editor / cancel), a text file opens in
-//! `$EDITOR` (default `hx`), and anything else is handed to the system opener.
+//! `$EDITOR` (falling back to the first of `nvim`, `vim`, `vi`, `nano` that is
+//! installed), and anything else is handed to the system opener.
 //!
 //! Rows are decorated the way a file explorer's are: a Nerd Font icon, a color
 //! for the entry's type, and a right-aligned size and modification time. None
@@ -56,6 +57,16 @@ const RECENT_SECS: u64 = 180 * 24 * 60 * 60;
 const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "ico", "tiff",
 ];
+/// Editors tried, in order, when no editor variable is set.
+///
+/// `$FF_NAV_EDITOR`, `$VISUAL` and `$EDITOR` all win over this, so it only has
+/// to cover the case where none of them is set. `vi` is on every POSIX system
+/// and `nano` on nearly every Linux distro, so one of the last two almost
+/// always resolves; `nvim` and `vim` come first because someone who has them
+/// installed meant to have them.
+const EDITOR_FALLBACKS: &[&str] = &["nvim", "vim", "vi", "nano"];
+/// Variables consulted for the editor, highest precedence first.
+const EDITOR_VARS: &[&str] = &["FF_NAV_EDITOR", "VISUAL", "EDITOR"];
 /// How long to let the system opener run before assuming it took the file.
 ///
 /// A desktop with no handler fails almost immediately, so this only has to
@@ -85,7 +96,8 @@ Environment:
   FF_NAV_FULLSCREEN=1        Same as --fullscreen
   FF_NAV_PREVIEW=1           Same as --preview-auto
   FF_NAV_IMAGE_CMD           Image renderer (default: chafa, then viu)
-  FF_NAV_EDITOR              Editor for text files ($VISUAL, $EDITOR, then hx)
+  FF_NAV_EDITOR              Editor for text files ($VISUAL, $EDITOR, then the
+                             first of nvim, vim, vi, nano on PATH)
   FF_NAV_OPENER              System opener (xdg-open, then /usr/bin/open)
   FF_NAV_CD_FILE             File to write the \"cd here\" path into
 ";
@@ -859,12 +871,41 @@ fn open_entry(path: &Path) -> Result<()> {
     sys_open(path)
 }
 
+/// Decide which editor to launch: the first variable in [`EDITOR_VARS`] that is
+/// set to something non-empty, else the first of [`EDITOR_FALLBACKS`] that is
+/// actually installed.
+///
+/// `var` and `on_path` are injected rather than read directly so this is unit
+/// testable: overriding `PATH` for a test would mean `env::set_var`, which is
+/// `unsafe` in edition 2024.
+///
+/// An empty variable counts as unset. `EDITOR=` is a common shell accident, and
+/// trying to exec "" only produces a confusing error.
+fn pick_editor(
+    var: impl Fn(&str) -> Option<String>,
+    on_path: impl Fn(&str) -> bool,
+) -> Option<String> {
+    EDITOR_VARS
+        .iter()
+        .find_map(|name| var(name).filter(|value| !value.trim().is_empty()))
+        .or_else(|| {
+            EDITOR_FALLBACKS
+                .iter()
+                .find(|editor| on_path(editor))
+                .map(|editor| (*editor).to_string())
+        })
+}
+
 /// Replace this process with the editor, so it owns the terminal outright.
 fn edit(path: &Path) -> Result<()> {
-    let editor = env::var("FF_NAV_EDITOR")
-        .or_else(|_| env::var("VISUAL"))
-        .or_else(|_| env::var("EDITOR"))
-        .unwrap_or_else(|_| "hx".to_string());
+    let Some(editor) = pick_editor(|name| env::var(name).ok(), |cmd| which(cmd).is_some()) else {
+        return Err(format!(
+            "no editor found: set ${}, or install one of {}",
+            EDITOR_VARS.join(", $"),
+            EDITOR_FALLBACKS.join(", ")
+        )
+        .into());
+    };
     Err(Command::new(editor).arg(path).exec().into())
 }
 
@@ -954,8 +995,18 @@ fn which(program: &str) -> Option<PathBuf> {
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
             .map(|dir| dir.join(program))
-            .find(|candidate| candidate.is_file())
+            .find(|candidate| is_executable(candidate))
     })
+}
+
+/// Whether `path` is a file this process could actually run.
+///
+/// The execute bit matters, not just existence: a non-executable `vi` earlier
+/// on `PATH` would otherwise shadow a working `nano`, and the editor cascade
+/// would settle on something it cannot launch.
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Read a single keypress from the controlling terminal.
@@ -1310,5 +1361,91 @@ mod tests {
         assert_eq!(human_size(512), "512B");
         assert_eq!(human_size(2048), "2.0K");
         assert_eq!(human_size(5 * 1024 * 1024), "5.0M");
+    }
+
+    /// Nothing set, nothing installed.
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+    fn nothing_installed(_: &str) -> bool {
+        false
+    }
+
+    #[test]
+    fn editor_vars_win_in_precedence_order() {
+        let all_set = |name: &str| Some(format!("{}-editor", name.to_lowercase()));
+        assert_eq!(
+            pick_editor(all_set, nothing_installed).as_deref(),
+            Some("ff_nav_editor-editor")
+        );
+
+        let visual_and_editor = |name: &str| match name {
+            "VISUAL" | "EDITOR" => Some(name.to_lowercase()),
+            _ => None,
+        };
+        assert_eq!(
+            pick_editor(visual_and_editor, nothing_installed).as_deref(),
+            Some("visual")
+        );
+
+        let editor_only = |name: &str| (name == "EDITOR").then(|| "editor".to_string());
+        assert_eq!(
+            pick_editor(editor_only, nothing_installed).as_deref(),
+            Some("editor")
+        );
+    }
+
+    #[test]
+    fn empty_editor_vars_count_as_unset() {
+        // `EDITOR=` is a common shell accident; exec'ing "" only confuses.
+        let blank = |name: &str| match name {
+            "FF_NAV_EDITOR" => Some(String::new()),
+            "VISUAL" => Some("   ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            pick_editor(blank, |cmd| cmd == "vim").as_deref(),
+            Some("vim")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_first_installed_editor() {
+        // nvim beats vim beats vi beats nano, whichever subset is present.
+        assert_eq!(
+            pick_editor(no_env, |cmd| matches!(cmd, "vim" | "vi" | "nano")).as_deref(),
+            Some("vim")
+        );
+        assert_eq!(
+            pick_editor(no_env, |cmd| cmd == "nano").as_deref(),
+            Some("nano")
+        );
+        assert_eq!(
+            pick_editor(no_env, |_| true).as_deref(),
+            Some(EDITOR_FALLBACKS[0])
+        );
+    }
+
+    #[test]
+    fn no_editor_at_all_is_reported_rather_than_guessed() {
+        assert_eq!(pick_editor(no_env, nothing_installed), None);
+    }
+
+    #[test]
+    fn which_only_accepts_files_with_the_execute_bit() {
+        // `which` itself reads $PATH, which a test must not mutate (edition
+        // 2024 makes `set_var` unsafe), so exercise the predicate it filters on.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-really-an-editor");
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&path));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&path));
+
+        // A directory named like the program is not a candidate either.
+        assert!(!is_executable(dir.path()));
     }
 }
