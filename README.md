@@ -157,14 +157,17 @@ line at a time.
 
 ## Library usage
 
-`ff` is also a Rust crate, so you can embed the same picker in your own tool:
+`ff` is also a Rust crate, so you can embed the same picker in your own tool.
+It is not published to crates.io (the `ff` name there belongs to an unrelated
+finite-field crate), so add it as a git dependency:
 
-```bash
-cargo add ff
+```toml
+[dependencies]
+ff = { git = "https://github.com/jacbart/ff" }
 ```
 
 See [`docs/LIBRARY.md`](docs/LIBRARY.md) for the tour and
-[docs.rs/ff](https://docs.rs/ff) for the reference. The matcher is usable on its
+`cargo doc --no-deps --open` for the reference. The matcher is usable on its
 own with `default-features = false`, which pulls in no dependencies at all.
 
 ## Development

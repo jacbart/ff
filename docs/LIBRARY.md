@@ -3,11 +3,15 @@
 `ff` is a Rust crate as well as a pair of binaries. Add it, hand it items,
 and get back what the user picked -- the same engine and TUI the CLI uses.
 
-```bash
-cargo add ff
+It is not on crates.io -- the `ff` name there is an unrelated finite-field
+crate, so `cargo add ff` fetches the wrong library. Depend on the git repo:
+
+```toml
+[dependencies]
+ff = { git = "https://github.com/jacbart/ff" }
 ```
 
-The reference lives on [docs.rs](https://docs.rs/ff); this page is the tour.
+The reference is `cargo doc --no-deps --open`; this page is the tour.
 [`ARCHITECTURE.md`](ARCHITECTURE.md) covers what is happening underneath, and
 `examples/readme_snippets.rs` compile-checks every snippet below.
 
@@ -108,7 +112,7 @@ let (session, tui_future) = FuzzyFinderSession::with_config(true, config);
 
 ## Feature flags
 
-Default features are `["cli"]`, so `cargo add ff` behaves as you would expect.
+Default features are `["cli"]`, so a plain dependency behaves as you would expect.
 A consumer that only wants the matcher can opt out and pull in nothing at all:
 
 ```toml
