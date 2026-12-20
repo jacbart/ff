@@ -140,6 +140,18 @@ impl PreviewState {
         }
     }
 
+    /// Whether selecting `item` calls for a new preview run.
+    ///
+    /// False while `item` is the one already shown *or still in flight*:
+    /// `start_loading` records the item the moment its task is spawned, so
+    /// matching `current_item` with `loading` still set means a child is
+    /// already running. Respawning there would kill the child on every
+    /// spinner redraw, and a preview slower than one spinner tick would never
+    /// finish.
+    pub fn needs_respawn(&self, item: &str) -> bool {
+        item != self.current_item
+    }
+
     /// Start loading a new item
     pub fn start_loading(&mut self, item: &str) {
         self.current_item = item.to_string();
@@ -948,6 +960,29 @@ mod tests {
         let cmd = build_preview_command("foo.md", &rules);
         // Since foo.md doesn't exist, auto returns ""
         assert_eq!(cmd, "");
+    }
+
+    #[test]
+    fn needs_respawn_is_false_while_the_same_item_is_in_flight() {
+        let mut state = PreviewState::new();
+        assert!(state.needs_respawn("a.rs"), "nothing shown yet");
+
+        state.start_loading("a.rs");
+        assert!(state.loading);
+        assert!(
+            !state.needs_respawn("a.rs"),
+            "a spinner redraw must not kill the running child"
+        );
+        assert!(state.needs_respawn("b.rs"), "the cursor moved on");
+
+        state.apply_result(PreviewUpdate {
+            item: "a.rs".to_string(),
+            result: PreviewResult::Success(Vec::new()),
+        });
+        assert!(
+            !state.needs_respawn("a.rs"),
+            "finished and still selected: nothing to do"
+        );
     }
 
     #[test]

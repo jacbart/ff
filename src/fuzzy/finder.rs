@@ -213,11 +213,12 @@ impl FuzzyFinder {
 
     /// Get selected items
     pub fn get_selected_items(&self) -> Vec<(usize, String)> {
-        let all_items = self.stream.get_all_items();
+        // Clone only the handful of selected items, never the whole corpus --
+        // this runs on every Enter press.
         let mut selected: Vec<(usize, String)> = self
             .selected_items
             .iter()
-            .map(|&idx| (idx, all_items[idx].clone()))
+            .map(|&idx| (idx, self.stream.item(idx).to_string()))
             .collect();
         // Sort by index to preserve original order
         selected.sort_by_key(|k| k.0);

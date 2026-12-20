@@ -274,22 +274,36 @@ async fn pick(
     style: Style,
 ) -> Result<Option<String>> {
     let (sender, receiver) = create_command_channel();
-    for entry in entries {
-        // The decoration travels beside the name rather than inside it, so the
-        // fuzzy query never sees an icon or a date.
-        sender
-            .send(TuiCommand::AddItemWithIndicator(
-                entry.name.clone(),
-                decorate(entry, style),
-            ))
-            .await?;
-    }
-    drop(sender); // closing the channel is what tells the TUI to size itself
+    // The decoration travels beside the name rather than inside it, so the
+    // fuzzy query never sees an icon or a date.
+    let items = entries
+        .iter()
+        .map(|entry| TuiCommand::AddItemWithIndicator(entry.name.clone(), decorate(entry, style)))
+        .collect();
+    feed_entries(items, sender);
 
     configure_for(config, dir, entries, self_exe, style);
 
     let selected = run_tui_with_indicators_resumable(receiver, false, config).await?;
     Ok(selected.into_iter().next().map(|(_, item)| item))
+}
+
+/// Feed the listing into the command channel from its own thread.
+///
+/// The channel holds 1000 commands and nothing drains it until the TUI runs,
+/// so on this single-threaded runtime a pre-TUI `send().await` parks forever
+/// in a directory with more entries than that. `blocking_send` from a plain
+/// thread parks the thread instead, and it wakes as the TUI drains. Dropping
+/// the sender at the end still closes the channel, which is what tells the
+/// TUI to size itself.
+fn feed_entries(items: Vec<TuiCommand>, sender: tokio::sync::mpsc::Sender<TuiCommand>) {
+    thread::spawn(move || {
+        for item in items {
+            if sender.blocking_send(item).is_err() {
+                break; // the TUI was dismissed before the listing finished
+            }
+        }
+    });
 }
 
 /// Point `config` at `dir`: the height ceiling for this listing, and the preview
@@ -2096,6 +2110,25 @@ fn sh_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn feed_entries_outruns_the_channel_capacity() {
+        // 5000 entries exceed the command channel's 1000 slots. The feeder has
+        // to park on its own thread rather than the runtime: the bug this pins
+        // down was a pre-TUI `send().await` wedging forever on the 1001st
+        // entry of a big directory, since nothing drained until the TUI ran.
+        let (sender, mut receiver) = create_command_channel();
+        let items = (0..5000)
+            .map(|i| TuiCommand::AddItem(format!("entry_{i}")))
+            .collect();
+        feed_entries(items, sender);
+
+        let mut received = 0;
+        while receiver.recv().await.is_some() {
+            received += 1;
+        }
+        assert_eq!(received, 5000);
+    }
 
     const ALL: Style = Style {
         icons: true,
