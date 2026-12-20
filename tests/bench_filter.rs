@@ -101,6 +101,46 @@ async fn bench_keystroke_latency_lean() {
     }
 }
 
+/// Severity detection, which `--logs` runs once per ingested line.
+///
+/// It sits on the producer's path rather than the event loop, but a follow
+/// stream can deliver a lot of lines, so it has to stay far cheaper than the
+/// filtering it feeds. Gated: the rest of this file proves the matcher stands
+/// alone, and `detect_level` lives behind the `tui` feature.
+#[cfg(feature = "tui")]
+#[tokio::test]
+#[ignore = "performance benchmark"]
+async fn bench_detect_level() {
+    let count = 100_000;
+    // A mix of the shapes the detector has to tell apart, so neither the early
+    // structured-field exits nor the full word scan dominates the average.
+    let lines: Vec<String> = (0..count)
+        .map(|i| match i % 4 {
+            0 => format!(
+                r#"{{"PRIORITY":"{}","MESSAGE":"request {i} handled"}}"#,
+                i % 8
+            ),
+            1 => format!("ts={i} level=error msg=\"conn refused\" code=502"),
+            2 => format!("Dec 19 22:00:04 cork nginx[{i}]: WARN upstream slow"),
+            _ => format!("plain line {i} with no level at all in it"),
+        })
+        .collect();
+
+    let start = Instant::now();
+    let mut levels = 0usize;
+    for line in &lines {
+        if ff::tui::detect_level(line) != ff::tui::LogLevel::Unknown {
+            levels += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "detect_level lines={count:>7}  total={:>8.1}ms  per_line={:>6}ns  classified={levels}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_nanos() / count as u128,
+    );
+}
+
 /// Ingestion under a live query: N items in batches of 1000 (the TUI's batch
 /// size), with a visible window prepared after each batch.
 #[tokio::test]

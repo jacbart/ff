@@ -11,8 +11,11 @@ use crate::input::{
     read_input, read_piped_stdin, reopen_stdin_from_tty, send_input_to_channel, stream_piped_stdin,
     take_piped_stdin,
 };
-use crate::tui::TuiConfig;
-use crate::tui::ui::{create_items_channel, run_tui_with_config};
+use crate::tui::ui::{
+    ItemIndicator, TuiCommand, create_command_channel, create_items_channel, run_tui_with_config,
+    run_tui_with_indicators,
+};
+use crate::tui::{TuiConfig, detect_level};
 
 /// Validate that TTY requirements are met for interactive mode.
 pub fn validate_tty_requirements() -> Result<(), String> {
@@ -118,6 +121,44 @@ fn print_item(
     }
 }
 
+/// Tint one row by the severity its text reports.
+///
+/// A blank glyph rather than a level letter: the ask was to make a stream
+/// scannable, not to spend columns on it. `Decorated` is the only indicator that
+/// colors the item text itself, and the glyph slot is what claims the two columns
+/// an undecorated row also reserves — so a log row starts in the same place a
+/// plain one does.
+fn decorate_log_line(line: &str) -> ItemIndicator {
+    let level = detect_level(line);
+    ItemIndicator::Decorated {
+        glyph: " ".to_string(),
+        glyph_color: crate::Color::Reset,
+        text_color: level.color(),
+        bold: level.bold(),
+        trailing: String::new(),
+    }
+}
+
+/// Forward plain items into the command channel, classifying each one.
+///
+/// Returns when the producer hangs up, dropping the command sender, which is how
+/// the TUI learns the stream has finished.
+async fn forward_decorated(
+    mut items: tokio::sync::mpsc::Receiver<String>,
+    commands: tokio::sync::mpsc::Sender<TuiCommand>,
+) {
+    while let Some(item) = items.recv().await {
+        let indicator = decorate_log_line(&item);
+        if commands
+            .send(TuiCommand::AddItemWithIndicator(item, indicator))
+            .await
+            .is_err()
+        {
+            break; // the TUI was dismissed while the producer was still writing
+        }
+    }
+}
+
 /// Run the interactive TUI.
 fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     validate_tty_requirements()?;
@@ -139,6 +180,7 @@ fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::err
     let config = build_tui_config(&options);
     let multi_select = options.multi_select;
     let line_number = options.line_number;
+    let logs = options.logs;
 
     let rt = tokio::runtime::Runtime::new()?;
     let selected = rt.block_on(async {
@@ -164,9 +206,23 @@ fn run_tui(input: InputSpec, options: RunOptions) -> Result<(), Box<dyn std::err
             }
         }
 
-        run_tui_with_config(receiver, multi_select, config)
-            .await
-            .map_err(|e| e as Box<dyn std::error::Error>)
+        // Log mode tints each row by severity, which rides along with the item
+        // as an indicator -- a different TUI entry point. Rather than teach every
+        // input source to emit commands, the plain stream is forwarded through
+        // one classifying task. That task needs a worker thread of its own, which
+        // is what the multi-threaded runtime is for: the event loop blocks in
+        // `event::poll` without yielding.
+        if logs {
+            let (commands, command_receiver) = create_command_channel();
+            tokio::spawn(forward_decorated(receiver, commands));
+            run_tui_with_indicators(command_receiver, multi_select, config)
+                .await
+                .map_err(|e| e as Box<dyn std::error::Error>)
+        } else {
+            run_tui_with_config(receiver, multi_select, config)
+                .await
+                .map_err(|e| e as Box<dyn std::error::Error>)
+        }
     })?;
 
     // fzf-compatible: a cancelled finder exits 130 so that `cmd "$(... | ff)"`
@@ -258,6 +314,44 @@ mod tests {
             height: None,
             height_percentage: None,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn log_rows_are_tinted_by_severity() {
+        let cases = [
+            (
+                "nginx[1]: ERROR upstream timed out",
+                Some(crate::Color::Red),
+                true,
+            ),
+            ("WARN disk nearly full", Some(crate::Color::Yellow), false),
+            ("INFO started", None, false),
+            ("nothing in particular", None, false),
+            (
+                r#"{"PRIORITY":"7","MESSAGE":"x"}"#,
+                Some(crate::Color::DarkGrey),
+                false,
+            ),
+        ];
+        for (line, expected_color, expected_bold) in cases {
+            match decorate_log_line(line) {
+                ItemIndicator::Decorated {
+                    glyph,
+                    text_color,
+                    bold,
+                    trailing,
+                    ..
+                } => {
+                    assert_eq!(text_color, expected_color, "line: {line}");
+                    assert_eq!(bold, expected_bold, "line: {line}");
+                    // Rows keep their text verbatim: the glyph slot is blank and
+                    // there is no trailing metadata column.
+                    assert_eq!(glyph, " ", "line: {line}");
+                    assert!(trailing.is_empty(), "line: {line}");
+                }
+                other => panic!("expected Decorated, got {other:?}"),
+            }
         }
     }
 

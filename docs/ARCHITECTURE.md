@@ -272,6 +272,14 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   by the query and desync the match underline. The trailing column is dropped
   when fewer than `MIN_NAME_COLS` would survive, so halving the pane for the
   preview costs the metadata rather than the filenames.
+- Decoration that arrives *with* an item is stored by the item's **original
+  index** (`ui.rs`'s `Indicators`), not by its text. A text-keyed map meant a
+  second copy of every decorated line — unaffordable for `ff --logs`, where every
+  line of a stream carries a tint — and collapsed duplicate lines onto one entry.
+  `UpdateIndicator` names its item by text, so that path keeps a map holding only
+  the items a caller actually named, and a text entry wins over an index entry: it
+  is always the later, deliberate override. Clearing stores `ItemIndicator::None`
+  rather than removing, so the clear wins too.
 - The cursor row is queried *unconditionally*, not only when stdout is a
   terminal: `layout::cursor_position` dups fd 1 aside, points it at `/dev/tty`
   for the duration of the `ESC[6n` round trip, and restores it. Reserving rows
@@ -356,6 +364,10 @@ What each item costs:
   subsequence check exit before any buffer is touched; matching items reuse
   the scratch buffers instead of allocating.
 
+`ff --logs` adds one `logview::detect_level` per ingested line, on the producer's
+path rather than the event loop: ~209 ns per line, 21 ms for 100k, against the
+~45 ms the ingest itself costs.
+
 Measured on a 100k-item corpus (`cargo test --release --test bench_filter --
 --ignored --nocapture`, x86_64-linux, 2026-12): the lean/TUI path's
 per-keystroke mean is **~2.9 ms** against the eager pipeline's ~15.5 ms on the
@@ -390,14 +402,16 @@ Measured on x86_64-linux, Rust 1.99.0, after v2.0.2:
 
 | Build | Size | Headroom |
 |---|---|---|
-| `cargo build --release` | 945,328 bytes (923 KiB) | 103,248 bytes |
-| `nix build` | 933,824 bytes (911 KiB) | 114,752 bytes |
+| `cargo build --release` | 959,880 bytes (937 KiB) | 88,696 bytes |
+| `nix build` | 948,312 bytes (926 KiB) | 100,264 bytes |
 
-The log renderer (`src/tui/logview.rs`) costs ~45 KiB of that, spread across the
-module rather than concentrated anywhere: `render` ~9 KiB with the four parsers
-inlined into it, `render_fields` ~5.7 KiB, `wrap_tokens` ~5.4 KiB, and a long
-tail. Trimming generic string parameters and runtime-width `format!` calls was
-measured and changed nothing, so the cost is the four formats, not the plumbing.
+Log mode costs ~59 KiB of that: ~45 KiB for the renderer
+(`src/tui/logview.rs`) and ~14 KiB for routing the CLI through the command
+channel. The renderer's cost is spread across the module rather than
+concentrated anywhere — `render` ~9 KiB with the four parsers inlined into it,
+`render_fields` ~5.7 KiB, `wrap_tokens` ~5.4 KiB, and a long tail. Trimming
+generic string parameters and runtime-width `format!` calls was measured and
+changed nothing, so the cost is the four formats, not the plumbing.
 
 The Nix build is the one the gate measures (`checks.<system>.binary-size` via
 `nix flake check`). It used to sit 169 KiB *above* the cargo build with only

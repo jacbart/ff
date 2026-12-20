@@ -292,6 +292,67 @@ enum TryNext {
     Disconnected,
 }
 
+/// Per-item decoration, stored without a second copy of the item text.
+///
+/// Decoration that arrives *with* an item is keyed by the item's original index,
+/// because items arrive in order and that index is what every read already has
+/// to hand. This used to be one `HashMap<String, ItemIndicator>`, which meant a
+/// full copy of every decorated line — unaffordable for `--logs`, where every
+/// line of a stream is decorated — and silently collapsed duplicate lines onto a
+/// single entry.
+///
+/// `UpdateIndicator` names its item by text, so that path keeps a map, holding
+/// only the items a caller actually named. A text entry wins over an index entry:
+/// it is always the later, deliberate override. Clearing stores
+/// `ItemIndicator::None` rather than removing, so the clear wins too instead of
+/// letting the add-time decoration reappear.
+#[derive(Default)]
+struct Indicators {
+    by_index: Vec<Option<ItemIndicator>>,
+    by_text: HashMap<String, ItemIndicator>,
+    /// Spinners in `by_index`, so the animation tick is O(1) rather than a scan
+    /// of the corpus. An item added as a spinner and later overridden by text
+    /// stays counted, which costs an idle repaint the diff renderer turns into
+    /// zero bytes — not worth a reverse index to avoid.
+    indexed_spinners: usize,
+}
+
+impl Indicators {
+    /// Record decoration that arrived with the item at `index`.
+    fn set_at(&mut self, index: usize, indicator: ItemIndicator) {
+        if index >= self.by_index.len() {
+            self.by_index.resize(index + 1, None);
+        }
+        if matches!(self.by_index[index], Some(ItemIndicator::Spinner)) {
+            self.indexed_spinners -= 1;
+        }
+        if indicator == ItemIndicator::Spinner {
+            self.indexed_spinners += 1;
+        }
+        self.by_index[index] = Some(indicator);
+    }
+
+    /// Apply an `UpdateIndicator`, which names its item by text.
+    fn set_by_text(&mut self, item: String, indicator: ItemIndicator) {
+        self.by_text.insert(item, indicator);
+    }
+
+    /// The decoration in force for a row, if any.
+    fn get(&self, original_index: Option<usize>, item: &str) -> Option<&ItemIndicator> {
+        self.by_text
+            .get(item)
+            .or_else(|| original_index.and_then(|i| self.by_index.get(i)?.as_ref()))
+    }
+
+    fn any_spinner(&self) -> bool {
+        self.indexed_spinners > 0
+            || self
+                .by_text
+                .values()
+                .any(|i| matches!(i, ItemIndicator::Spinner))
+    }
+}
+
 /// Item source for the event loop.
 ///
 /// The TUI has two public entry points: a plain item channel, and a command
@@ -339,8 +400,10 @@ async fn run_event_loop(
     let mut fuzzy_finder = FuzzyFinder::new_lean(multi_select);
     let mut stdout = io::stderr();
 
-    // Per-item indicators storage (keyed by item text)
-    let mut item_indicators: HashMap<String, ItemIndicator> = HashMap::new();
+    let mut item_indicators = Indicators::default();
+    // Items arrive in order, so the nth one received is original index n-1 --
+    // which is how `Indicators` keys decoration without copying item text.
+    let mut items_received = 0usize;
     let mut global_status = GlobalStatus::Loading(None);
 
     // Enable raw mode and hide cursor
@@ -436,19 +499,17 @@ async fn run_event_loop(
                         match command {
                             TuiCommand::AddItem(item) => {
                                 items_buffer.push(item);
+                                items_received += 1;
                             }
                             TuiCommand::AddItemWithIndicator(item, indicator) => {
                                 if indicator != ItemIndicator::None {
-                                    item_indicators.insert(item.clone(), indicator);
+                                    item_indicators.set_at(items_received, indicator);
                                 }
                                 items_buffer.push(item);
+                                items_received += 1;
                             }
                             TuiCommand::UpdateIndicator(item, indicator) => {
-                                if indicator == ItemIndicator::None {
-                                    item_indicators.remove(&item);
-                                } else {
-                                    item_indicators.insert(item, indicator);
-                                }
+                                item_indicators.set_by_text(item, indicator);
                                 needs_redraw = true;
                             }
                             TuiCommand::SetGlobalStatus(status) => {
@@ -635,7 +696,7 @@ async fn run_event_loop(
                     } else {
                         false
                     };
-                    let indicator = item_indicators.get(item);
+                    let indicator = item_indicators.get(original_index, item);
 
                     draw_item_with_indicator_to_buffer_left(
                         &mut screen_buffer,
@@ -900,9 +961,7 @@ async fn run_event_loop(
             last_spinner_update = Instant::now();
             let has_spinners = !receiver_exhausted
                 || matches!(global_status, GlobalStatus::Loading(_))
-                || item_indicators
-                    .values()
-                    .any(|i| matches!(i, ItemIndicator::Spinner));
+                || item_indicators.any_spinner();
             if has_spinners {
                 needs_redraw = true;
             }
@@ -1599,6 +1658,55 @@ fn draw_item_with_indicator_to_buffer_left(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indicators_are_keyed_by_index_and_overridden_by_text() {
+        let mut indicators = Indicators::default();
+        indicators.set_at(0, ItemIndicator::Spinner);
+        indicators.set_at(2, ItemIndicator::Warning);
+
+        assert_eq!(
+            indicators.get(Some(0), "first"),
+            Some(&ItemIndicator::Spinner)
+        );
+        assert_eq!(indicators.get(Some(1), "second"), None);
+        assert_eq!(
+            indicators.get(Some(2), "third"),
+            Some(&ItemIndicator::Warning)
+        );
+        // Duplicate text no longer collapses: index 2 keeps its own decoration
+        // even though index 1 shares nothing with it.
+        assert_eq!(indicators.get(None, "first"), None);
+
+        // An UpdateIndicator names its item by text and wins over the add-time
+        // decoration -- that is the documented spinner-then-result pattern.
+        indicators.set_by_text("first".to_string(), ItemIndicator::Success);
+        assert_eq!(
+            indicators.get(Some(0), "first"),
+            Some(&ItemIndicator::Success)
+        );
+
+        // Clearing wins too, rather than letting the spinner reappear.
+        indicators.set_by_text("first".to_string(), ItemIndicator::None);
+        assert_eq!(indicators.get(Some(0), "first"), Some(&ItemIndicator::None));
+    }
+
+    #[test]
+    fn indicators_track_spinners_for_the_animation_tick() {
+        let mut indicators = Indicators::default();
+        assert!(!indicators.any_spinner());
+
+        indicators.set_at(5, ItemIndicator::Spinner);
+        assert!(indicators.any_spinner());
+        // Replacing the same index clears the count again.
+        indicators.set_at(5, ItemIndicator::Success);
+        assert!(!indicators.any_spinner());
+
+        indicators.set_by_text("task".to_string(), ItemIndicator::Spinner);
+        assert!(indicators.any_spinner());
+        indicators.set_by_text("task".to_string(), ItemIndicator::None);
+        assert!(!indicators.any_spinner());
+    }
 
     #[test]
     fn compute_layout_splits_for_the_preview_pane() {
