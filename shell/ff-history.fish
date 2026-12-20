@@ -5,10 +5,25 @@
 #
 # Displaces fish's own history-search widget. The picked line is put on the
 # command line for you to edit or run -- nothing is executed for you.
+#
+# Whatever is already on the command line is carried into the finder as its
+# query, so `git comm` then C-r opens already filtered. Esc is two-stage from
+# there: the first clears the query and shows all of history, the second exits
+# and leaves the line exactly as you typed it.
 
 function ff-history-widget --description 'Search shell history with ff'
+    # `string collect --allow-empty` is load-bearing: a command substitution that
+    # produces nothing expands to *zero* arguments in fish, so a bare
+    # `--query (commandline)` on an empty line would leave --query to swallow the
+    # next flag. This way an empty line passes one empty argument instead.
+    set -l query (commandline | string collect --allow-empty)
     # fish's `history` already lists newest-first and deduplicates on store.
-    set -l selected (history | ff --height-percentage 40 --prompt 'history> ' </dev/tty)
+    #
+    # No `</dev/tty` on ff here, unlike ff-nav.fish: that redirect would replace
+    # the pipe this reads history from, and ff would exit with "Missing required
+    # argument". ff reopens /dev/tty itself once piped stdin is consumed, which
+    # is what keeps the keyboard working.
+    set -l selected (history | ff --query $query --height-percentage 40 --prompt 'history> ')
     # A cancel (ff exits 130) prints nothing, which is the same "leave the line
     # alone" the exit code would have signalled -- so no special case.
     if test -n "$selected"

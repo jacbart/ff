@@ -12,7 +12,7 @@ in [`README.md`](../README.md) (`ff`) and [`ff-nav.md`](ff-nav.md) (`ff-nav`).
 | Key | What it does |
 |---|---|
 | `C-f` | Fuzzy-navigate from the current directory. Enter descends, `.` cds your shell there, a file opens in your editor or the system opener. |
-| `C-r` | Fuzzy-search shell history. The picked command lands on the command line, ready to edit or run. |
+| `C-r` | Fuzzy-search shell history, starting from whatever you had already typed. The picked command lands on the command line, ready to edit or run. |
 
 Both run **inline in the pane you are already in** — the box is drawn over a few
 rows above the prompt and then cleaned up, so nothing takes over the screen and

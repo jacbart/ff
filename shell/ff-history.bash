@@ -7,16 +7,25 @@
 #
 # The picked line is written straight into readline's buffer through
 # $READLINE_LINE, so it lands on the command line for you to edit or run --
-# nothing is executed for you.
+# nothing is executed for you. That same buffer is carried *into* the finder as
+# its query, so `git comm` then C-r opens already filtered. Esc is two-stage
+# from there: the first clears the query and shows all of history, the second
+# exits and leaves the line exactly as you typed it.
 
 __ff_history_widget() {
   local selected
   # `fc -lnr 1` lists the whole history newest-first with no entry numbers;
   # sed strips fc's leading indent and awk drops repeats, keeping the newest.
+  # An empty $READLINE_LINE passes --query '', same as not passing it at all.
+  #
+  # No `</dev/tty` on ff here, unlike ff-nav.bash: that redirect would replace
+  # the pipe this reads history from, and ff would exit with "Missing required
+  # argument". ff reopens /dev/tty itself once piped stdin is consumed, which is
+  # what keeps the keyboard working.
   selected=$(fc -lnr 1 \
     | command sed -E 's/^[[:space:]]+//' \
     | command awk '!seen[$0]++' \
-    | ff --height-percentage 40 --prompt 'history> ' </dev/tty)
+    | ff --query "$READLINE_LINE" --height-percentage 40 --prompt 'history> ')
   # A cancel (ff exits 130) leaves `selected` empty, which is the same "leave
   # the line alone" the exit code would have signalled -- so no special case.
   if [[ -n $selected ]]; then
