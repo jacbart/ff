@@ -22,6 +22,12 @@ This installs two binaries: `ff`, the fuzzy finder, and `ff-nav`, a fuzzy file
 navigator with icons, type colors and size/time columns -- see
 [`docs/ff-nav.md`](docs/ff-nav.md).
 
+To get the two keys the author actually uses -- `C-f` to navigate and open,
+`C-r` to search history -- source the widgets in [`shell/`](shell/) for zsh,
+bash, fish or nushell, plus the tmux bindings. See
+[`docs/WORKFLOW.md`](docs/WORKFLOW.md) for setup and for using `ff` in scripts
+of your own.
+
 ## Usage
 
 ```
@@ -88,8 +94,8 @@ ls | ff -p auto --preview-auto
 ls | ff -p 'bat --color=always {rs,toml}' -p 'glow {md}' -p 'cat' --preview-auto
 ```
 
-The pane starts hidden. `Ctrl+P` toggles it, `Right` focuses it, `Ctrl+D` and
-`Ctrl+U` scroll it half a page at a time:
+The pane starts hidden. `Ctrl+P` toggles it, `Right` focuses it, and `Ctrl+D`
+and `Ctrl+U` scroll it in chunks:
 
 ![Ctrl+P reveals the preview pane; bat highlights the .rs files and the auto rule handles the rest](docs/demo/ff-preview.gif)
 
@@ -115,27 +121,37 @@ if ff --filter wip list.txt >/dev/null; then echo "found work in progress"; fi
 ff accepts input from multiple sources:
 
 - **Files** -- read lines from a file (`ff items.txt`)
-- **Directories** -- list entries in a directory (`ff ./src/`)
-- **Stdin** -- pipe output from another command (`ls | ff`)
+- **Directories** -- list entries in a directory (`ff ./src/`), or force a
+  listing for a path that may not exist yet with `ff dir:./src/`
+- **Stdin** -- pipe output from another command (`ls | ff`), or name it
+  explicitly as `-` (`ls | ff -`)
 - **Inline items** -- pass items directly as arguments (`ff a b c`)
-- **URLs** -- read from HTTP/HTTPS endpoints or Unix sockets
+- **URLs** -- read from HTTP/HTTPS endpoints (`ff https://host/list`) or Unix
+  sockets (`ff unix:///tmp/items.sock`)
 
 ## Controls
 
 | Key | Action |
 |-----|--------|
 | Type | Filter items in real-time |
-| Up/Down | Navigate results |
-| Enter | Select (single) or confirm selection (multi) |
-| Tab/Space | Toggle selection (multi-select mode) |
+| Backspace | Delete the last query character |
+| Up/Down | Move through results -- or scroll the preview one line, when it has focus |
+| Enter | Select (single) or confirm the selection (multi) |
+| Tab | Toggle selection and move down one row (multi-select mode) |
+| Space | Toggle selection without moving (multi-select mode) |
 | Ctrl+P | Toggle preview pane |
 | Right Arrow | Focus preview pane |
 | Left Arrow | Focus list |
-| Ctrl+U | Scroll preview half-page up |
-| Ctrl+D | Scroll preview half-page down |
+| Ctrl+U | Scroll preview up |
+| Ctrl+D | Scroll preview down |
 | Ctrl+F | Toggle fullscreen |
-| Esc | Clear query, then exit |
+| Esc | Return focus to the list, if the preview has it; otherwise clear the query, then exit |
 | Ctrl+C, Ctrl+Q | Exit without selection |
+
+`Ctrl+U` and `Ctrl+D` scroll by half of *at most 20 lines*, not by half the pane
+-- the key handler does not see the configured height, so the step is capped
+rather than proportional (`available_height_for_preview` in `src/tui/events.rs`).
+With the preview focused, `Up`/`Down` scroll it one line at a time.
 
 ## Library Usage
 
@@ -227,6 +243,8 @@ let config = TuiConfig {
     ready_message: Some("Ready".into()),
     preview_rules: vec![],
     preview_auto: false,
+    // `None` for the default `"> "`.
+    prompt: None,
 };
 
 let (session, tui_future) = FuzzyFinderSession::with_config(true, config);
@@ -246,7 +264,10 @@ cargo test             # unit, integration, and doc tests
 ```
 
 The release binary is budgeted at **under 1 MiB**; `scripts/check-size.sh`
-enforces it and fails CI if the budget is exceeded.
+enforces it and fails CI if the budget is exceeded. The budget measures
+`bin/ff` only, so `bin/ff-nav` and the data files in `shell/` do not count
+against it. One wrinkle: the Nix build sources from git, so a newly created file
+under `shell/` has to be `git add`ed before `nix build` will see it.
 
 ## License
 

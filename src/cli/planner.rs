@@ -40,7 +40,7 @@ pub struct RunOptions {
     pub show_help_text: bool,
     /// Preview rules (scanned in order; empty exts = default)
     pub preview_rules: Vec<PreviewRule>,
-    /// Auto-show preview on cursor move
+    /// Start with the preview pane visible; Ctrl+P toggles it from there
     pub preview_auto: bool,
     /// Start in fullscreen; Ctrl+F toggles it at runtime either way
     pub fullscreen: bool,

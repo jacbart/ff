@@ -72,3 +72,10 @@ required-features = ["tui", "input"]
 [lib]
 name = "ff"
 path = "src/lib.rs"
+
+# Compile-check for README.md's Rust snippets, which are not doctests. Gated so
+# `cargo test --no-default-features` -- the build that proves `fuzzy` stands
+# alone -- does not try to link an example that uses the TUI and a runtime.
+[[example]]
+name = "readme_snippets"
+required-features = ["cli"]

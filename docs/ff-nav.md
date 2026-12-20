@@ -43,7 +43,7 @@ These are all optional, and `ff-nav` finds them on its own:
 |---|---|
 | `bat` | syntax highlighting in file previews (without it, plain text with line numbers) |
 | `chafa` or `viu` | images rendered in the preview pane instead of a one-line description |
-| `hx` / any `$EDITOR` | the editor that opens for text files |
+| `nvim` / `vim` / `vi` / `nano`, or any `$EDITOR` | the editor that opens for text files |
 | `xdg-open` (Linux), `open` (macOS, built in) | opening media, PDFs, archives |
 
 ## Usage
@@ -68,10 +68,11 @@ ff-nav --preview <dir> <item>    internal: the preview dispatcher
 | `..` | goes up |
 | `.` | "cd here" — quits and `cd`s the shell or pane you came from |
 | a text file | opens in `$EDITOR` |
+| an empty file | opens in `$EDITOR` too -- there is nothing to sniff, and the opener would be the wrong guess |
 | an executable file | asks first: `[e]xecute / [o]pen in editor / [c]ancel` |
 | anything else | hands it to the system opener, and offers your editor if nothing can open it |
 
-Arrow keys move, Enter picks, Esc or Ctrl+C quits. `C-p` shows and hides the
+Arrow keys move, Enter picks, Esc, Ctrl+C or Ctrl+Q quits. `C-p` shows and hides the
 preview pane, which starts hidden, and `C-f` toggles fullscreen. Both of those
 stay put as you move: open the pane once and it's still open three directories
 down.
@@ -137,59 +138,22 @@ If the renderer fails or isn't there, you get the one-line description instead.
 
 ## Shell integration
 
-### tmux — `prefix + C-f`
+Ready-made widgets for zsh, bash, fish, nushell and tmux live in
+[`shell/`](../shell/); [`WORKFLOW.md`](WORKFLOW.md) covers how to source them and
+which default keys they displace.
 
-```tmux
-unbind C-f
-bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' "ff-nav"
-```
-
-Run `tmux source-file ~/.tmux.conf`, then hit `prefix` followed by `C-f`. Keep
-the `-d '#{pane_current_path}'` — without it, popups open in `$HOME` instead of
-wherever you were.
-
-A popup already owns its window, so inline mode just leaves the box floating in
-empty space. `--fullscreen --preview-auto` makes it fill the popup with the
-preview pane open from the first frame:
-
-```tmux
-bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
-  "ff-nav --fullscreen --preview-auto"
-```
-
-### zsh — plain `C-f`
-
-```zsh
-# ff-nav (C-f): fuzzy navigate + open; the "." entry cds this shell.
-function ff-nav-widget() {
-  local cdfile dir
-  cdfile=$(mktemp)
-  {
-    exec </dev/tty
-    FF_NAV_CD_FILE=$cdfile ff-nav
-  }
-  dir=$(<"$cdfile")
-  command rm -f "$cdfile"
-  [[ -n $dir && -d $dir ]] && builtin cd -- "$dir"
-  zle reset-prompt
-}
-zle -N ff-nav-widget
-bindkey -M emacs '^F' ff-nav-widget
-bindkey -M viins '^F' ff-nav-widget
-bindkey -M vicmd '^F' ff-nav-widget
-```
-
-`C-f` is normally `forward-char`, so drop whichever `bindkey` line covers a
-keymap you'd rather leave alone. On zsh-helix-mode, add
-`bindkey -M hxins '^F' ff-nav-widget`.
+The one thing worth knowing before you wire anything up: bind `ff-nav` to run
+**inline in the pane**, not in a popup. Picking `.` means "cd here", and only a
+shell in that pane can act on it — see below. A popup works, but falls back to
+typing `cd <dir>` into the pane.
 
 ## How "cd here" reaches the caller
 
 A process can't change its parent's directory, so picking `.` reports the path
 back out instead, using the first channel that's available:
 
-1. `$FF_NAV_CD_FILE` — writes the path to that file. This is what the zsh widget
-   above relies on: it makes a temp file, then `cd`s to whatever shows up in it.
+1. `$FF_NAV_CD_FILE` — writes the path to that file. This is what the shell
+   widgets rely on: each makes a temp file, then `cd`s to whatever shows up in it.
 2. Inside tmux — `tmux send-keys` types `cd <dir>` into the calling pane. A
    `display-popup` has no pane of its own, so an untargeted `send-keys` lands on
    the pane the popup came from.
@@ -199,7 +163,7 @@ back out instead, using the first channel that's available:
 
 | Variable | Effect |
 |---|---|
-| `FF_NAV_EDITOR` | editor for text files; falls back to `$VISUAL`, `$EDITOR`, then `hx` |
+| `FF_NAV_EDITOR` | editor for text files; falls back to `$VISUAL`, `$EDITOR`, then the first of `nvim`, `vim`, `vi`, `nano` found on `PATH` |
 | `FF_NAV_OPENER` | system opener; falls back to `xdg-open`, then `/usr/bin/open` |
 | `FF_NAV_CD_FILE` | file to write the "cd here" path into (see above) |
 | `FF_NAV_ICONS` | `0`, `false` or `no` turns icons off, same as `--no-icons` |

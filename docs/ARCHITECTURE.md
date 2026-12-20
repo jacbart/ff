@@ -4,7 +4,7 @@
 embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 
 - **Goal:** a fast, small (`< 1 MiB` compiled) `fzf` alternative.
-- **Scale:** ~7.8k lines across 24 Rust files.
+- **Scale:** ~9.3k lines across 21 Rust files under `src/` (~10.3k / 26 counting `build.rs` and `tests/`).
 - **Runtime:** Tokio multi-thread runtime, `crossterm` for terminal control.
 
 ---
@@ -30,6 +30,11 @@ embeddable Rust library (`ff` crate). Both share the same engine and TUI.
 | `src/tui/buffer.rs` | `Cell`/`Style`/`ScreenBuffer`; double-buffered ANSI rendering. |
 | `src/tui/preview.rs` | Preview rules, command building/escaping, ANSI parsing, pane state. |
 | `src/tui/layout.rs` | Cursor/size fallbacks via `stderr` queries and `stty`. |
+| `src/cli/mod.rs`, `src/fuzzy/mod.rs` | Module wiring only. |
+| `src/tui/mod.rs` | Module wiring plus the `tui` re-export surface (§5). |
+| `src/tests.rs` | Tests that must survive `--no-default-features`. |
+| `build.rs` | `vergen` build metadata, read back by `get_build_info`. |
+| `shell/` | Sourceable shell and tmux integrations (not Rust) — see [`WORKFLOW.md`](WORKFLOW.md). |
 
 Dependency direction is strictly one-way: `bin → cli → tui → fuzzy`, with `input`
 used by `cli` and `tui`-adjacent helpers. `fuzzy` never depends on `tui`.
@@ -42,7 +47,7 @@ binary enables `cli`, so nothing below changes the binary's build.
 | Feature | Modules | Third-party crates |
 |---|---|---|
 | *(none)* | `fuzzy` | none — zero dependencies |
-| `tui` | `tui` | `crossterm`, `tokio` (`rt`, `sync`) |
+| `tui` | `tui` | `crossterm`, `libc`, `tokio` (`rt`, `sync`) |
 | `input` | `input` | `libc`, `tokio` (`fs`, `io-util`, `net`, `sync`) |
 | `cli` | `cli`, `help` (implies `tui` + `input`) | + `tokio` (`rt-multi-thread`, `macros`) |
 
@@ -241,13 +246,19 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   by the query and desync the match underline. The trailing column is dropped
   when fewer than `MIN_NAME_COLS` would survive, so halving the pane for the
   preview costs the metadata rather than the filenames.
-- `position()` is only queried when stdout is the terminal
-  (`layout::stdout_is_terminal`); otherwise the box is reserved at the bottom of
-  the screen. Size falls back to `stty size -F /dev/stderr`
+- The cursor row is queried *unconditionally*, not only when stdout is a
+  terminal: `layout::cursor_position` dups fd 1 aside, points it at `/dev/tty`
+  for the duration of the `ESC[6n` round trip, and restores it. Reserving rows
+  at the bottom is the fallback for a terminal that never answers, not for a
+  redirected stdout — which is what makes the box land on the real cursor row
+  inside `sel=$(list | ff)`. Size falls back to `stty size -F /dev/stderr`
   (`layout::get_terminal_size_from_stderr`).
 - In stdin-pipeline mode, fd 0 is replaced with `/dev/tty` via `libc::dup2`
-  so `crossterm` can read keys after the pipe is consumed. This is the only
-  `unsafe` block in the codebase.
+  so `crossterm` can read keys after the pipe is consumed. That is one of three
+  `unsafe` sites in the tree; the others are the fd swap in
+  `layout::cursor_position` just above, and `ff-nav`'s `libc::localtime_r` and
+  `TIOCGWINSZ` calls. All of them are FFI into `libc` and nothing else — see
+  hard rule 6 in [`AGENTS.md`](../AGENTS.md).
 
 ---
 
@@ -260,9 +271,10 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   `run_tui_with_indicators`, `run_tui_with_indicators_resumable`,
   `create_items_channel`, `create_command_channel`, `TuiConfig`,
   `ItemIndicator`, `GlobalStatus`, `TuiCommand`, `PreviewState`, `PreviewResult`,
-  `PreviewRule`, `Color` (re-exported from crossterm so that building an
-  indicator needs no direct dependency on it).
+  `PreviewUpdate`, `PreviewRule`, `Color` (re-exported from crossterm so that
+  building an indicator needs no direct dependency on it).
 - Sessions: `FuzzyFinderSession`, `FuzzyFinderWithIndicators`, `SessionResult`.
+- Build metadata: `get_build_info` (populated by `build.rs` through `vergen`).
 
 All of these are behind a Cargo feature (see §1.1):
 
@@ -344,15 +356,16 @@ The compiled binary must stay below **1 MiB** (`1,048,576` bytes).
 | `get_filtered_items() -> &[String]` forces a `String` clone per match per keystroke | Removing it needs an index-based or `Arc<str>` API (breaking). |
 | `PreparedItem` duplicates each item as `clean` + `lower` | Roughly 2× memory per item; see §6. |
 | Inline mode blocks on a cursor-position (DSR) query | A terminal that never answers makes `--height` hang. |
-| Terminal width is read once before the loop, not per frame | Resizing mid-session leaves the preview split and the item pane's right edge at the old width until the finder is re-run. Most visible with `ff-nav`'s trailing column, which then renders past the new edge. |
+| Terminal width for the *layout math* is read once before the loop, not per frame | `ScreenBuffer` is resized from a fresh `size()` on every redraw, but `left_width`/`right_width` keep the pre-loop value, so resizing mid-session leaves the preview split and the item pane's right edge at the old width until the finder is re-run. Most visible with `ff-nav`'s trailing column, which then renders past the new edge. |
 | `README`/`lib.rs` used to claim LSH and quicksort | Corrected; scoring uses a tiered stable sort. |
 
 ---
 
 ## 9. Testing
 
-- `cargo test` — 294 tests: 221 unit (205 in the library, 16 in `ff-nav`),
-  65 integration across `tests/{cli,fuzzy,input}_integration_tests.rs`,
+- `cargo test` — 303 tests: 230 unit (209 in the library, 21 in `ff-nav`),
+  65 integration across `tests/{cli,fuzzy,input}_integration_tests.rs` (plus one
+  `#[ignore]`d benchmark in `tests/bench_filter.rs`),
   8 doc-tests.
 - `cargo test --no-default-features` must also pass (80 tests): it is the gate
   that keeps the matcher free of terminal and network dependencies.

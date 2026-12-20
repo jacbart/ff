@@ -31,7 +31,7 @@ nix build                   # builds ./result/bin/ff
 nix flake check             # build + 1 MiB binary-size check
 nix fmt                     # nixfmt-tree
 
-cargo test                  # 294 tests (unit + integration + doc-tests)
+cargo test                  # 303 tests (unit + integration + doc-tests)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo build --release && ./scripts/check-size.sh target/release/ff
@@ -65,20 +65,34 @@ shows actually changes.
 ```
 src/bin/ff.rs      binary entry (the `ff` fuzzy finder)
 src/bin/ff_nav.rs  binary entry (`ff-nav`, a navigator built on the library)
+src/lib.rs         public API surface, session handles, build info
 src/cli/           argv planning (planner), execution (main), tty detection
+src/help.rs        the `ff --help` text
 src/input.rs       file / dir / unix / http / stdin sources
 src/fuzzy/         scoring + finder state + item stream  (no TUI dependencies)
-src/tui/           loop (ui), keys (events), drawing (buffer), preview, layout
-docs/              architecture notes, ff-nav guide
-docs/demo/         vhs tapes + the GIFs they render (common.tape is shared)
+src/tui/           loop (ui), keys (events), legacy keys (controls),
+                   drawing (buffer), preview, layout
+src/tests.rs       tests that must survive --no-default-features
+build.rs           vergen build metadata, read back by get_build_info
+tests/             integration tests (cli / fuzzy / input) + bench_filter
+shell/             sourceable shell + tmux integrations (zsh, bash, fish, nu)
+docs/              architecture notes, ff-nav guide, workflow guide
+docs/demo/         vhs tapes + the GIFs they render (common.tape is shared,
+                   demo-env.sh builds the recording sandbox)
 scripts/           release.sh, check-size.sh, record-demos.sh
 ```
+
+`shell/` holds no Rust. The files are installed to `$out/share/ff` by
+`default.nix`'s `postInstall` so Nix consumers can source them by store path;
+they are data, so they cost the 1 MiB binary budget nothing. Note that the Nix
+build sources from git, so a **new** file under `shell/` has to be `git add`ed
+before `nix build` can see it.
 
 Dependency direction is one-way: `cli → tui → fuzzy`. Do not make `fuzzy`
 depend on `tui` or `crossterm`.
 
 Cargo features mirror that direction: `default = ["cli"]`, `cli = tui + input`,
-`tui = crossterm + tokio(runtime, sync)`, `input = libc + tokio(fs, io, net)`.
+`tui = crossterm + libc + tokio(runtime, sync)`, `input = libc + tokio(fs, io, net)`.
 `src/fuzzy/` must compile with `--no-default-features`, i.e. with zero
 dependencies. If you add a dependency to `fuzzy`, the minimal build breaks —
 that is the point, so do not "fix" it by widening a feature.
@@ -96,9 +110,13 @@ that is the point, so do not "fix" it by widening a feature.
    They are parallel vectors; update all three together.
 5. **Restore terminal state on every exit path** (alternate screen, inline rows,
    cursor, raw mode).
-6. **Keep `unsafe` out of new code.** The existing `libc::dup2` block in
-   `input.rs` is the only permitted one; it exists to reopen `/dev/tty` after
-   piped stdin is consumed.
+6. **Keep `unsafe` out of new code.** There are exactly three sanctioned sites,
+   all of them plain FFI into `libc`: the `dup2` in `input.rs` that reopens
+   `/dev/tty` after piped stdin is consumed, the fd swap in
+   `tui/layout.rs::cursor_position` that keeps `ESC[6n` off the caller's stdout,
+   and `ff_nav.rs`'s `localtime_r` + `TIOCGWINSZ` calls. Do not add a fourth —
+   and in tests in particular, inject a lookup rather than reaching for
+   `env::set_var`, which is `unsafe` in edition 2024 (see `pick_editor`).
 7. **Edition 2024 match ergonomics.** Do not write `ref`/`&` inside a pattern
    that is already implicitly borrowing; bind and then borrow (`as_deref()` is
    usually cleanest).
@@ -117,6 +135,14 @@ that is the point, so do not "fix" it by widening a feature.
   `resolve_input` are pure and easy to test) rather than in `cli_main`.
 - Terminal interaction is not covered by automated tests. Manually verify with:
   `ff file.txt`, `ls | ff`, `ff file.txt --height 10`, and `-p 'cat' --preview-auto`.
+- README's Rust snippets are **not** doctests. `examples/readme_snippets.rs`
+  mirrors them so `cargo clippy --all-targets` fails when one drifts from the
+  API — a `TuiConfig` literal with a missing field shipped once because nothing
+  compiled it. If you change a public signature or add a `TuiConfig` field,
+  update the README block *and* that example together.
+- The files in `shell/` have no Rust test. Syntax-check them with their own
+  interpreters (`zsh -n`, `bash -n`, `fish --no-execute`, `nu --commands
+  'source …'`, `tmux source-file`) and smoke-test the widgets by hand.
 
 ## Known debt (do not make it worse)
 
@@ -135,5 +161,7 @@ that is the point, so do not "fix" it by widening a feature.
 - Commit messages follow Conventional Commits (`feat:`, `fix:`, `refactor:`,
   `chore:`).
 - Releases are cut with `./scripts/release.sh <version>`, which bumps
-  `Cargo.toml`, verifies the Nix build, regenerates `CHANGELOG.md` with
-  `git-cliff`, and tags `v<version>`.
+  `Cargo.toml`, updates and validates `Cargo.lock`, verifies the Nix build,
+  *prepends* the unreleased `git-cliff` section to `CHANGELOG.md` — it does not
+  regenerate the file, and it skips the step entirely if a `## [<version>]`
+  heading is already there — and tags `v<version>`.

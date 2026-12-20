@@ -18,15 +18,17 @@ pub fn print_usage() {
     eprintln!("      --height-percentage <N>    Max TUI height as % of terminal");
     eprintln!("      --fullscreen               Start fullscreen (Ctrl+F toggles)");
     eprintln!(
-        "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} for filters)"
+        "  -p, --preview <cmd>            Preview command (repeatable, {{ext1,ext2}} to filter\n                                 by extension, 'auto' for smart detection)"
     );
-    eprintln!("      --preview-auto             Auto-show preview on cursor move");
+    eprintln!(
+        "      --preview-auto             Start with the preview pane visible (Ctrl+P toggles)"
+    );
     eprintln!("      --prompt <text>            Prompt left of the query (default: \"> \")");
     eprintln!("      --help-text                Show the keyboard help inside the TUI");
     eprintln!("  -h, --help                     Show this help message");
     eprintln!("  -V, --version                  Show version information");
     eprintln!();
-    eprintln!("Flags may appear before or after the input. Use -- to end flag parsing,");
+    eprintln!("Flags may appear before, after, or between inputs. Use -- to end flag parsing,");
     eprintln!("for example: ff -- --name-starting-with-dashes");
     eprintln!();
     eprintln!("Examples:");

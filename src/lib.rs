@@ -33,16 +33,16 @@
 //! | Feature | Enables | Additional dependencies |
 //! |---|---|---|
 //! | *(none)* | [`FuzzyFinder`] and the scoring API | none |
-//! | `tui` | [`run_tui`], [`TuiConfig`], previews | `crossterm`, `tokio` |
+//! | `tui` | [`run_tui`], [`TuiConfig`], previews | `crossterm`, `libc`, `tokio` |
 //! | `input` | `ff::input`: file, directory, stdin, socket, HTTP sources | `libc`, `tokio` |
 //! | `cli` | [`cli_main`], the argument parser | `tui` + `input` |
 //!
 //! ```toml
 //! # Scorer only, no terminal code, no dependencies:
-//! ff = { version = "1", default-features = false }
+//! ff = { version = "2", default-features = false }
 //!
 //! # Embed the TUI, but feed it your own items:
-//! ff = { version = "1", default-features = false, features = ["tui"] }
+//! ff = { version = "2", default-features = false, features = ["tui"] }
 //! ```
 
 // === Internal Modules ===
