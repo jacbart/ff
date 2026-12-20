@@ -480,6 +480,33 @@ pub fn get_build_info() -> String {
 
 /// Convert Unix timestamp to YYYY-MM-DD format
 fn timestamp_to_date(timestamp: i64) -> String {
+    let (year, month, day, _, _, _) = civil_from_epoch(timestamp);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Convert a Unix timestamp to `YYYY-MM-DD HH:MM:SSZ`.
+///
+/// UTC, not local time: converting to local needs `libc::localtime_r`, and
+/// `unsafe` is confined to three files (see hard rule 7 in `AGENTS.md`).
+#[cfg(feature = "tui")]
+pub(crate) fn format_epoch_utc(timestamp: i64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_epoch(timestamp);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Break a Unix timestamp into its civil parts, in UTC.
+///
+/// Walks years and months rather than using the usual closed-form algorithm:
+/// this is called once per build-info string and once per rendered log record,
+/// so clarity beats cleverness. Pre-epoch timestamps clamp to the epoch.
+pub(crate) fn civil_from_epoch(timestamp: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let timestamp = timestamp.max(0);
+    let seconds_of_day = timestamp % 86400;
+    let (hour, minute, second) = (
+        (seconds_of_day / 3600) as u32,
+        ((seconds_of_day % 3600) / 60) as u32,
+        (seconds_of_day % 60) as u32,
+    );
     let days_since_epoch = timestamp / 86400;
     let mut year = 1970;
     let mut days_in_year = 365;
@@ -506,7 +533,7 @@ fn timestamp_to_date(timestamp: i64) -> String {
             break;
         }
     }
-    format!("{year:04}-{month:02}-{day:02}")
+    (year, month, day, hour, minute, second)
 }
 
 fn is_leap_year(year: i64) -> bool {

@@ -2,6 +2,7 @@ pub mod buffer;
 pub mod controls;
 pub mod events;
 pub mod layout;
+pub mod logview;
 pub mod preview;
 pub mod ui;
 
