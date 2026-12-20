@@ -7,8 +7,8 @@ pub mod ui;
 
 pub use buffer::ScreenBuffer;
 pub use preview::{
-    PREVIEW_TIMEOUT, PreviewResult, PreviewRule, PreviewState, PreviewTask, PreviewUpdate,
-    StyledLine, parse_ansi_output,
+    PREVIEW_TIMEOUT, PreviewCache, PreviewResult, PreviewRule, PreviewState, PreviewTask,
+    PreviewUpdate, StyledLine, parse_ansi_output,
 };
 pub use ui::{
     GlobalStatus, ItemIndicator, TuiCommand, TuiConfig, create_command_channel,

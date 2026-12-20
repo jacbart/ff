@@ -91,6 +91,46 @@ pub const PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// A line of styled text segments
 pub type StyledLine = Vec<(String, Option<Color>, Option<Color>, bool, bool)>;
 
+/// Rendered previews, shared and bounded.
+///
+/// Values are `Arc`ed so a hit costs a pointer clone instead of a deep copy of
+/// every styled line, and the cache holds only the most recent 64 distinct
+/// commands, evicted in insertion order.
+/// Carried in [`TuiConfig`](crate::tui::TuiConfig), so a resumable session —
+/// `ff-nav` moving between directories — keeps the previews it has already
+/// rendered. Keys are the fully expanded preview *commands*, which embed the
+/// absolute path, so same-named files in different directories never collide.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewCache {
+    entries: HashMap<String, std::sync::Arc<Vec<StyledLine>>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PreviewCache {
+    /// How many previews to keep.
+    const CAP: usize = 64;
+
+    fn get(&self, key: &str) -> Option<std::sync::Arc<Vec<StyledLine>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, lines: std::sync::Arc<Vec<StyledLine>>) {
+        if self.entries.insert(key.clone(), lines).is_none() {
+            self.order.push_back(key);
+            if self.order.len() > Self::CAP
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Preview pane state
 #[derive(Debug, Clone)]
 pub struct PreviewState {
@@ -98,14 +138,16 @@ pub struct PreviewState {
     pub visible: bool,
     /// Whether preview pane has keyboard focus
     pub focused: bool,
-    /// Parsed output lines
-    pub lines: Vec<StyledLine>,
+    /// Parsed output lines, shared with the cache
+    pub lines: std::sync::Arc<Vec<StyledLine>>,
     /// Scroll offset
     pub scroll: usize,
-    /// Cache: item text → parsed lines
-    pub cache: HashMap<String, Vec<StyledLine>>,
+    /// Cache: expanded preview command → parsed lines
+    pub cache: PreviewCache,
     /// Currently previewed item
     pub current_item: String,
+    /// Cache key of the preview in flight or shown: the expanded command
+    pub current_key: String,
     /// Waiting for command output
     pub loading: bool,
     /// Error message if command failed
@@ -120,13 +162,19 @@ impl Default for PreviewState {
 
 impl PreviewState {
     pub fn new() -> Self {
+        Self::with_cache(PreviewCache::default())
+    }
+
+    /// Start with previews rendered by an earlier run (see [`PreviewCache`]).
+    pub fn with_cache(cache: PreviewCache) -> Self {
         Self {
             visible: false,
             focused: false,
-            lines: Vec::new(),
+            lines: std::sync::Arc::new(Vec::new()),
             scroll: 0,
-            cache: HashMap::new(),
+            cache,
             current_item: String::new(),
+            current_key: String::new(),
             loading: false,
             error: None,
         }
@@ -152,14 +200,16 @@ impl PreviewState {
         item != self.current_item
     }
 
-    /// Start loading a new item
-    pub fn start_loading(&mut self, item: &str) {
+    /// Start loading a new item; `key` is the expanded preview command, which
+    /// is what the cache is keyed by.
+    pub fn start_loading(&mut self, item: &str, key: &str) {
         self.current_item = item.to_string();
+        self.current_key = key.to_string();
         self.loading = true;
         self.error = None;
         self.scroll = 0;
-        if let Some(cached) = self.cache.get(item) {
-            self.lines = cached.clone();
+        if let Some(cached) = self.cache.get(key) {
+            self.lines = cached;
             self.loading = false;
         }
     }
@@ -175,8 +225,10 @@ impl PreviewState {
         self.loading = false;
         match update.result {
             PreviewResult::Success(lines) => {
-                self.lines = lines.clone();
-                self.cache.insert(self.current_item.clone(), lines);
+                let lines = std::sync::Arc::new(lines);
+                self.cache
+                    .insert(self.current_key.clone(), std::sync::Arc::clone(&lines));
+                self.lines = lines;
                 self.error = None;
             }
             PreviewResult::Error(msg) => {
@@ -967,7 +1019,7 @@ mod tests {
         let mut state = PreviewState::new();
         assert!(state.needs_respawn("a.rs"), "nothing shown yet");
 
-        state.start_loading("a.rs");
+        state.start_loading("a.rs", "cat a.rs");
         assert!(state.loading);
         assert!(
             !state.needs_respawn("a.rs"),
@@ -988,7 +1040,7 @@ mod tests {
     #[test]
     fn test_apply_result_ignores_stale_item() {
         let mut state = PreviewState::new();
-        state.start_loading("a.rs");
+        state.start_loading("a.rs", "cat a.rs");
         assert!(state.loading);
 
         state.apply_result(PreviewUpdate {
@@ -1004,14 +1056,14 @@ mod tests {
 
         assert!(state.loading, "a stale result must not clear loading");
         assert!(state.lines.is_empty());
-        assert!(!state.cache.contains_key("b.rs"));
+        assert!(state.cache.get("cat a.rs").is_none());
         assert_eq!(state.current_item, "a.rs");
     }
 
     #[test]
     fn test_apply_result_updates_lines_and_cache() {
         let mut state = PreviewState::new();
-        state.start_loading("a.rs");
+        state.start_loading("a.rs", "cat a.rs");
 
         state.apply_result(PreviewUpdate {
             item: "a.rs".to_string(),
@@ -1026,8 +1078,49 @@ mod tests {
 
         assert!(!state.loading);
         assert_eq!(state.lines[0][0].0, "fresh");
-        assert!(state.cache.contains_key("a.rs"));
+        assert!(
+            state.cache.get("cat a.rs").is_some(),
+            "cached under the expanded command"
+        );
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn cache_hits_share_lines_and_eviction_is_bounded() {
+        let mut state = PreviewState::new();
+        state.start_loading("a.rs", "cat a.rs");
+        state.apply_result(PreviewUpdate {
+            item: "a.rs".to_string(),
+            result: PreviewResult::Success(vec![vec![(
+                "one".to_string(),
+                None,
+                None,
+                false,
+                false,
+            )]]),
+        });
+
+        // A hit is a pointer clone of the same allocation, not a deep copy.
+        let shown = std::sync::Arc::clone(&state.lines);
+        state.start_loading("b.rs", "cat b.rs");
+        assert!(state.loading, "different command: miss");
+        state.start_loading("a.rs", "cat a.rs");
+        assert!(!state.loading, "same command: hit");
+        assert!(std::sync::Arc::ptr_eq(&shown, &state.lines));
+
+        // Insertion-order eviction keeps the cache bounded.
+        for i in 0..(PreviewCache::CAP + 10) {
+            state.start_loading("x", &format!("cmd {i}"));
+            state.apply_result(PreviewUpdate {
+                item: "x".to_string(),
+                result: PreviewResult::Success(Vec::new()),
+            });
+        }
+        assert_eq!(state.cache.len(), PreviewCache::CAP);
+        assert!(
+            state.cache.get("cmd 0").is_none(),
+            "oldest entries are evicted first"
+        );
     }
 
     fn not_cancelled() -> std::sync::atomic::AtomicBool {

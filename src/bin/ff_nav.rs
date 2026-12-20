@@ -394,15 +394,21 @@ fn list_dir(dir: &Path) -> Vec<Entry> {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            // `file_type` does not follow symlinks; a symlinked directory should
-            // still behave like one here.
+            // `file_type` comes straight from the directory entry on most
+            // filesystems, so it costs no extra syscall.
             let file_type = entry.file_type().ok();
             let is_symlink = file_type.is_some_and(|t| t.is_symlink());
-            let meta = entry.path().metadata().ok();
+            // One stat per entry: the non-following `entry.metadata()`
+            // describes everything but symlinks, which are the one case that
+            // needs the following stat so a linked directory still navigates
+            // (and sizes) like what it points at.
+            let meta = if is_symlink {
+                entry.path().metadata().ok()
+            } else {
+                entry.metadata().ok()
+            };
             let is_dir = file_type
-                .map(|t| {
-                    t.is_dir() || (t.is_symlink() && meta.as_ref().is_some_and(|m| m.is_dir()))
-                })
+                .map(|t| t.is_dir() || (is_symlink && meta.as_ref().is_some_and(|m| m.is_dir())))
                 .unwrap_or(false);
 
             let kind = if is_symlink {
@@ -432,8 +438,14 @@ fn list_dir(dir: &Path) -> Vec<Entry> {
         }
     }
 
-    dirs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    // Natural, case-insensitive order unless the old byte order is asked for.
+    if matches!(env::var("FF_NAV_SORT").as_deref(), Ok("bytes")) {
+        dirs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    } else {
+        dirs.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+        files.sort_unstable_by(|a, b| natural_cmp(&a.name, &b.name));
+    }
 
     let mut items = Vec::with_capacity(dirs.len() + files.len() + 2);
     items.push(synthetic("..", Kind::Parent));
@@ -441,6 +453,50 @@ fn list_dir(dir: &Path) -> Vec<Entry> {
     items.append(&mut dirs);
     items.append(&mut files);
     items
+}
+
+/// Natural, case-insensitive ordering: `file2` before `file10`, `Zebra` after
+/// `apple`. Digit runs compare as numbers (leading zeros stripped), everything
+/// else as lowercased bytes. Full ties fall back to plain byte order so the
+/// result is total and stable across runs. `FF_NAV_SORT=bytes` restores the
+/// old byte order wholesale.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn trim_zeros(run: &[u8]) -> &[u8] {
+        let first = run.iter().position(|&b| b != b'0').unwrap_or(run.len());
+        &run[first..]
+    }
+
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < ab.len() && j < bb.len() {
+        let (x, y) = (ab[i], bb[j]);
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let si = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let sj = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let (ra, rb) = (trim_zeros(&ab[si..i]), trim_zeros(&bb[sj..j]));
+            // More digits = bigger number; same digits = lexicographic.
+            let ord = ra.len().cmp(&rb.len()).then_with(|| ra.cmp(rb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let (lx, ly) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+            if lx != ly {
+                return lx.cmp(&ly);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (ab.len() - i).cmp(&(bb.len() - j)).then_with(|| a.cmp(b))
 }
 
 fn synthetic(name: &str, kind: Kind) -> Entry {
@@ -836,13 +892,27 @@ fn print_listing(dir: &Path, style: Style) {
 
 /// Numbered plain text: the last rung of every text cascade, and the only one
 /// that needs nothing installed.
+///
+/// Reads at most the pane's worth of lines (bounded at 1 MiB besides), never
+/// the whole file — this is also the fallback for multi-gigabyte logs.
 fn print_lines(path: &Path) {
-    if let Ok(contents) = fs::read(path) {
-        let text = String::from_utf8_lossy(&contents);
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        for (n, line) in text.lines().take(PREVIEW_LINES).enumerate() {
-            let _ = writeln!(out, "{:>4} {line}", n + 1);
+    use io::BufRead;
+
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let mut reader = io::BufReader::new(file).take(1024 * 1024);
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut line = Vec::new();
+    for n in 1..=PREVIEW_LINES {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                let _ = writeln!(out, "{n:>4} {}", text.trim_end_matches(['\n', '\r']));
+            }
         }
     }
 }
@@ -2128,6 +2198,69 @@ mod tests {
             received += 1;
         }
         assert_eq!(received, 5000);
+    }
+
+    #[test]
+    fn natural_cmp_orders_numbers_and_ignores_case() {
+        use std::cmp::Ordering;
+
+        // Digit runs compare as numbers.
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("file10", "file2"), Ordering::Greater);
+        assert_eq!(natural_cmp("v1.9", "v1.10"), Ordering::Less);
+        // Case does not split the alphabet in two.
+        assert_eq!(natural_cmp("Zebra", "apple"), Ordering::Greater);
+        assert_eq!(natural_cmp("apple", "Banana"), Ordering::Less);
+        // Prefixes sort first; exact ties fall back to byte order.
+        assert_eq!(natural_cmp("abc", "abcd"), Ordering::Less);
+        assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
+        assert_eq!(natural_cmp("A", "a"), Ordering::Less);
+        // Leading zeros: numerically equal, byte order breaks the tie.
+        assert_eq!(natural_cmp("file007", "file7"), Ordering::Less);
+        // Sorting a realistic list end-to-end.
+        let mut names = vec!["file10", "File2", "apple", "Zebra", "file1"];
+        names.sort_unstable_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["apple", "file1", "File2", "file10", "Zebra"]);
+    }
+
+    #[test]
+    fn list_dir_classifies_and_orders_a_real_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("b10.txt"), "x").unwrap();
+        fs::write(dir.path().join("b2.txt"), "x").unwrap();
+        let exec = dir.path().join("run.sh");
+        fs::write(&exec, "#!/bin/sh\n").unwrap();
+        let mut perms = fs::metadata(&exec).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exec, perms).unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        symlink(dir.path().join("sub"), dir.path().join("link_dir")).unwrap();
+
+        let entries = list_dir(dir.path());
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "..",
+                ".",
+                "link_dir/",
+                "sub/",
+                "b2.txt",
+                "b10.txt",
+                "run.sh"
+            ],
+            "dirs (incl. symlinked ones) first, then files in natural order"
+        );
+        let kind_of = |n: &str| entries.iter().find(|e| e.name == n).unwrap().kind;
+        assert_eq!(kind_of("link_dir/"), Kind::Symlink);
+        assert_eq!(kind_of("run.sh"), Kind::Exec);
+        assert_eq!(kind_of("b2.txt"), Kind::File);
+        assert_eq!(kind_of("sub/"), Kind::Dir);
+        // The single non-following stat still fills in sizes for plain files.
+        let b2 = entries.iter().find(|e| e.name == "b2.txt").unwrap();
+        assert_eq!(b2.size, 1);
     }
 
     const ALL: Style = Style {

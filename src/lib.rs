@@ -235,6 +235,11 @@ pub use crossterm::style::Color;
 #[cfg(feature = "tui")]
 pub use tui::PreviewState;
 
+/// Bounded cache of rendered previews, carried across resumable runs through
+/// [`TuiConfig::preview_cache`].
+#[cfg(feature = "tui")]
+pub use tui::PreviewCache;
+
 /// Result of a preview command execution.
 #[cfg(feature = "tui")]
 pub use tui::PreviewResult;

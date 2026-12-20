@@ -138,6 +138,14 @@ pub struct TuiConfig {
     /// shifts the query one column into its right half. Prefer single-width
     /// characters -- a Nerd Font glyph rather than an emoji.
     pub prompt: Option<String>,
+    /// Previews rendered by earlier runs of this config.
+    ///
+    /// The resumable entry points seed the pane from it and write it back on
+    /// exit, so a session that swaps item lists (`ff-nav` changing directory)
+    /// keeps the previews it already paid for. Bounded; see
+    /// [`PreviewCache`](crate::tui::preview::PreviewCache). Leave it defaulted
+    /// to start cold.
+    pub preview_cache: crate::tui::preview::PreviewCache,
 }
 
 impl Default for TuiConfig {
@@ -153,6 +161,7 @@ impl Default for TuiConfig {
             preview_rules: Vec::new(),
             preview_auto: false,
             prompt: None,
+            preview_cache: crate::tui::preview::PreviewCache::default(),
         }
     }
 }
@@ -168,14 +177,7 @@ impl TuiConfig {
         Self {
             fullscreen: false,
             height: Some(height),
-            height_percentage: None,
-            show_help_text: true,
-            show_loading_indicator: true,
-            loading_message: None,
-            ready_message: None,
-            preview_rules: Vec::new(),
-            preview_auto: false,
-            prompt: None,
+            ..Self::default()
         }
     }
 
@@ -183,32 +185,14 @@ impl TuiConfig {
     pub fn with_height_percentage(percentage: f32) -> Self {
         Self {
             fullscreen: false,
-            height: None,
             height_percentage: Some(percentage),
-            show_help_text: true,
-            show_loading_indicator: true,
-            loading_message: None,
-            ready_message: None,
-            preview_rules: Vec::new(),
-            preview_auto: false,
-            prompt: None,
+            ..Self::default()
         }
     }
 
     /// Create a fullscreen configuration
     pub fn fullscreen() -> Self {
-        Self {
-            fullscreen: true,
-            height: None,
-            height_percentage: None,
-            show_help_text: true,
-            show_loading_indicator: true,
-            loading_message: None,
-            ready_message: None,
-            preview_rules: Vec::new(),
-            preview_auto: false,
-            prompt: None,
-        }
+        Self::default()
     }
 
     /// The largest box this configuration may ever occupy.
@@ -412,8 +396,8 @@ async fn run_event_loop(
     let mut receiver_exhausted = false;
     let mut scroll_offset = 0;
 
-    // Preview state
-    let mut preview_state = PreviewState::new();
+    // Preview state, seeded with whatever earlier runs already rendered.
+    let mut preview_state = PreviewState::with_cache(mem::take(&mut config.preview_cache));
     if config.preview_auto && !config.preview_rules.is_empty() {
         preview_state.visible = true;
     }
@@ -948,8 +932,9 @@ async fn run_event_loop(
 
     // What a resumable caller needs to pick up from (see `run_tui_resumable`).
     // `fullscreen` is already current -- Ctrl+F writes it in place -- so the pane
-    // is the only half left to record.
+    // and its cache are what is left to record.
     config.preview_auto = preview_state.visible;
+    config.preview_cache = mem::take(&mut preview_state.cache);
 
     Ok(selected_items)
 }
@@ -1066,15 +1051,17 @@ fn maybe_update_preview(
         // Kills the child process; `abort()` alone cannot stop a blocking task.
         task.cancel();
     }
-    preview_state.start_loading(&item);
-    if !preview_state.loading {
-        // Was cached
-        return;
-    }
+    // The expanded command doubles as the cache key: it embeds the full path,
+    // so same-named items under different preview rules never collide.
     let cmd = build_preview_command(&item, &config.preview_rules);
+    preview_state.start_loading(&item, &cmd);
     if cmd.is_empty() {
         preview_state.loading = false;
         preview_state.error = Some("No preview rule matched".to_string());
+        return;
+    }
+    if !preview_state.loading {
+        // Was cached
         return;
     }
     let sender = preview_sender.clone();

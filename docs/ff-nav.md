@@ -266,6 +266,7 @@ back out instead, using the first channel that's available:
 | `FF_NAV_OPENER` | system opener; falls back to `xdg-open`, then `/usr/bin/open` |
 | `FF_NAV_CD_FILE` | file to write the "cd here" path into (see above) |
 | `FF_NAV_ICONS` | `0`, `false` or `no` turns icons off, same as `--no-icons` |
+| `FF_NAV_SORT` | `bytes` restores plain byte-order sorting; the default is natural and case-insensitive (`file2` before `file10`, `apple` before `Zebra`) |
 | `FF_NAV_STAT` | `0`, `false` or `no` turns the size/time column off |
 | `FF_NAV_FULLSCREEN` | `1`, `true` or `yes` starts fullscreen, same as `--fullscreen` |
 | `FF_NAV_PREVIEW` | `1`, `true` or `yes` starts with the pane open, same as `--preview-auto` |

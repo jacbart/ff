@@ -81,6 +81,8 @@ fn configuration() -> TuiConfig {
         preview_auto: false,
         // `None` for the default `"> "`.
         prompt: None,
+        // Previews rendered by earlier resumable runs; default to start cold.
+        preview_cache: ff::PreviewCache::default(),
     }
 }
 

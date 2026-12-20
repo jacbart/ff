@@ -53,6 +53,7 @@ fn build_tui_config(options: &RunOptions) -> TuiConfig {
         preview_rules: options.preview_rules.clone(),
         preview_auto: options.preview_auto,
         prompt: options.prompt.clone(),
+        preview_cache: Default::default(),
     }
 }
 
