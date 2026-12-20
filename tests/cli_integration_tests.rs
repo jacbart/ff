@@ -218,6 +218,28 @@ fn logs_mode_rejects_a_competing_default_preview() {
 }
 
 #[test]
+fn query_flag_requires_a_value() {
+    let output = ff(&["apple", "--query"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Missing text after --query"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn query_is_ignored_in_filter_mode() {
+    // --query seeds the TUI's query; --filter carries its own and never starts
+    // a TUI, so the seed must not narrow -- or widen -- what filter mode prints.
+    let output = ff(&["--query", "zzz", "--filter", "app", "apple", "banana"]);
+
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    assert_eq!(stdout(&output), "apple\n");
+}
+
+#[test]
 fn filter_mode_exits_cleanly_when_stdout_closes_early() {
     // `ff --filter … | head` closes the pipe early. Writing to it must not
     // panic with "failed printing to stdout".

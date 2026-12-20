@@ -105,6 +105,8 @@ let config = TuiConfig {
     preview_auto: false,
     // `None` for the default `"> "`.
     prompt: None,
+    // Starts unfiltered; a non-empty string pre-fills the query.
+    initial_query: String::new(),
     // Previews rendered by earlier resumable runs; default to start cold.
     preview_cache: ff::PreviewCache::default(),
 };

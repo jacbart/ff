@@ -139,6 +139,13 @@ pub struct TuiConfig {
     /// shifts the query one column into its right half. Prefer single-width
     /// characters -- a Nerd Font glyph rather than an emoji.
     pub prompt: Option<String>,
+    /// Query the finder starts with; empty starts unfiltered.
+    ///
+    /// A *starting* value only: it is typed into the query as if you had typed
+    /// it, so backspace shortens it and Esc clears it, and nothing brings it
+    /// back. Shell widgets use this to carry the command line into the finder
+    /// (see `shell/ff-history.zsh`).
+    pub initial_query: String,
     /// Previews rendered by earlier runs of this config.
     ///
     /// The resumable entry points seed the pane from it and write it back on
@@ -162,6 +169,7 @@ impl Default for TuiConfig {
             preview_rules: Vec::new(),
             preview_auto: false,
             prompt: None,
+            initial_query: String::new(),
             preview_cache: crate::tui::preview::PreviewCache::default(),
         }
     }
@@ -398,6 +406,13 @@ async fn run_event_loop(
     // the reads below, so they are paid once per frame and only for the rows
     // actually drawn.
     let mut fuzzy_finder = FuzzyFinder::new_lean(multi_select);
+    // Seeding the query before any item has arrived is the cheap end of
+    // `set_query`: there is nothing to match against yet, and the items that
+    // stream in afterwards are filtered as they land, exactly as they would be
+    // had the query been typed mid-stream.
+    if !config.initial_query.is_empty() {
+        fuzzy_finder.set_query(config.initial_query.clone()).await;
+    }
     let mut stdout = io::stderr();
 
     let mut item_indicators = Indicators::default();

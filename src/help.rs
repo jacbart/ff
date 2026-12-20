@@ -27,6 +27,9 @@ pub fn print_usage() {
         "      --preview-auto             Start with the preview pane visible (Ctrl+P toggles)"
     );
     eprintln!("      --prompt <text>            Prompt left of the query (default: \"> \")");
+    eprintln!(
+        "  -q, --query <text>             Start with this query already typed (Esc clears it)"
+    );
     eprintln!("      --help-text                Show the keyboard help inside the TUI");
     eprintln!("  -h, --help                     Show this help message");
     eprintln!("  -V, --version                  Show version information");
@@ -47,6 +50,7 @@ pub fn print_usage() {
     eprintln!("  ls | ff -p 'bat {{rs,toml}}' -p 'glow {{md}}' -p 'cat'");
     eprintln!("  ls | ff -p 'bat' --preview-auto");
     eprintln!("  journalctl -fu nginx | ff --logs   Follow a unit's log, formatted in the preview");
+    eprintln!("  history | ff -q 'git co'       Open with the query already typed");
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ ff [OPTIONS] [INPUT]
 | `--preview-auto` | Start with the preview pane visible (`Ctrl+P` toggles it) |
 | `-l`, `--logs` | Log mode: tint rows by severity, format the selected record in the preview |
 | `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
+| `-q`, `--query <text>` | Start with this query already typed; Esc clears it (TUI only) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
 | `-V`, `--version` | Show version information |

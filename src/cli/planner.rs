@@ -46,6 +46,8 @@ pub struct RunOptions {
     pub fullscreen: bool,
     /// Prompt drawn left of the query; `None` keeps the default `"> "`
     pub prompt: Option<String>,
+    /// Query the TUI starts with; `None` starts unfiltered
+    pub query: Option<String>,
     /// Log mode: the built-in log preview, plus rows tinted by severity
     pub logs: bool,
 }
@@ -179,6 +181,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     let value = take_value(args, &mut idx, inline, "Missing text after --prompt")?;
                     parsed.options.prompt = Some(value);
                 }
+                "query" => {
+                    let value = take_value(args, &mut idx, inline, "Missing text after --query")?;
+                    parsed.options.query = Some(value);
+                }
                 "filter" => {
                     let value = take_value(args, &mut idx, inline, "Missing query after --filter")?;
                     parsed.filter = Some(value);
@@ -213,6 +219,16 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                             &value,
                             &mut has_default_preview,
                         )?;
+                        break;
+                    }
+                    'q' => {
+                        let attached: String = flags[pos + 1..].iter().collect();
+                        let value = if attached.is_empty() {
+                            take_value(args, &mut idx, None, "Missing text after --query")?
+                        } else {
+                            attached
+                        };
+                        parsed.options.query = Some(value);
                         break;
                     }
                     'f' => {
@@ -538,6 +554,66 @@ mod tests {
     fn detects_missing_prompt_text() {
         let args = to_args(&["ff", "file.txt", "--prompt"]);
         assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
+    }
+
+    #[test]
+    fn query_flag_takes_a_value() {
+        let parsed = parse(&["ff", "--query", "git co", "apple"]);
+        assert_eq!(parsed.options.query.as_deref(), Some("git co"));
+        assert_eq!(parsed.positionals, vec!["apple"]);
+    }
+
+    #[test]
+    fn query_flag_takes_an_inline_value() {
+        let parsed = parse(&["ff", "--query=git co", "apple"]);
+        assert_eq!(parsed.options.query.as_deref(), Some("git co"));
+    }
+
+    #[test]
+    fn query_short_flag_takes_a_separate_or_attached_value() {
+        assert_eq!(
+            parse(&["ff", "-q", "git co", "apple"])
+                .options
+                .query
+                .as_deref(),
+            Some("git co")
+        );
+        // Everything after -q in the same token is its value, like -p and -f.
+        assert_eq!(
+            parse(&["ff", "-qgit", "apple"]).options.query.as_deref(),
+            Some("git")
+        );
+    }
+
+    #[test]
+    fn query_defaults_to_none() {
+        let parsed = parse(&["ff", "apple"]);
+        assert_eq!(parsed.options.query, None);
+    }
+
+    #[test]
+    fn detects_missing_query_text() {
+        let args = to_args(&["ff", "file.txt", "--query"]);
+        assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
+        let args = to_args(&["ff", "file.txt", "-q"]);
+        assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
+    }
+
+    #[test]
+    fn query_is_dropped_in_filter_mode() {
+        // --query seeds the TUI, which --filter never starts. It carries its own
+        // query, so the two are not a conflict -- the TUI-only one is ignored,
+        // as every other TUI-only option is.
+        assert_eq!(
+            plan_cli_action(&to_args(&[
+                "ff", "--query", "zzz", "--filter", "app", "apple"
+            ])),
+            CliAction::Filter {
+                input: InputSpec::Items(to_args(&["apple"])),
+                query: "app".to_string(),
+                line_number: false,
+            }
+        );
     }
 
     #[test]
