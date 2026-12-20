@@ -221,158 +221,124 @@ impl ScreenBuffer {
         self.set_cell(x, y, Cell::styled(ch, fg, bg, bold, underline));
     }
 
-    /// Render the buffer to a string containing ANSI escape sequences.
-    /// This produces the complete output that can be written to the terminal.
+    /// Render the full buffer to ANSI escape sequences (no previous frame).
     pub fn render(&self, start_row: u16) -> String {
-        let mut output = String::with_capacity((self.width as usize + 20) * self.height as usize);
+        self.render_diff(None, start_row, false)
+    }
 
-        // Track current style state to minimize escape sequences
+    /// Render the full buffer for fullscreen mode (starting at row 0).
+    pub fn render_fullscreen(&self) -> String {
+        self.render_diff(None, 0, true)
+    }
+
+    /// Render only the rows that changed since `prev`.
+    ///
+    /// `prev` must hold the frame currently on screen, with the same
+    /// dimensions and anchor; pass `None` to repaint everything (first frame,
+    /// resize, mode switch — a dimension mismatch falls back to a full repaint
+    /// by itself). Unchanged rows emit nothing. Emitted rows write their cells
+    /// up to the last non-default one and then clear to end of line, so
+    /// trailing blanks cost nothing. Only a forced fullscreen repaint clears
+    /// the whole screen — doing that every frame was the flicker.
+    pub fn render_diff(
+        &self,
+        prev: Option<&ScreenBuffer>,
+        start_row: u16,
+        fullscreen: bool,
+    ) -> String {
+        let mut output = String::with_capacity(1024);
+        let prev = prev.filter(|p| p.width == self.width && p.height == self.height);
+        if fullscreen && prev.is_none() {
+            let _ = write!(output, "\x1b[H\x1b[2J");
+        }
+
+        // Track current style state to minimize escape sequences. Skipped rows
+        // emit nothing, so the terminal's SGR state carries across them and
+        // the tracking stays valid.
         let mut current_fg: Option<Color> = None;
         let mut current_bg: Option<Color> = None;
         let mut current_bold = false;
         let mut current_underline = false;
+        let default_cell = Cell::default();
+        let width = self.width as usize;
+        let mut changed = false;
 
         for y in 0..self.height {
+            let range = (y as usize) * width..(y as usize + 1) * width;
+            let row = &self.cells[range.clone()];
+            if let Some(p) = prev
+                && p.cells[range] == *row
+            {
+                continue;
+            }
+            changed = true;
+
             // Move cursor to start of line
             let _ = write!(output, "\x1b[{};1H", start_row + y + 1);
 
-            // Clear the line first
-            let _ = write!(output, "\x1b[2K");
+            let last_used = row.iter().rposition(|c| *c != default_cell);
+            if let Some(last) = last_used {
+                for cell in &row[..=last] {
+                    // Check if we need to reset (going from styled to unstyled)
+                    let needs_reset = (current_bold && !cell.bold)
+                        || (current_underline && !cell.underline)
+                        || (current_fg.is_some() && cell.fg.is_none())
+                        || (current_bg.is_some() && cell.bg.is_none());
 
-            for x in 0..self.width {
-                let idx = (y as usize) * (self.width as usize) + (x as usize);
-                let cell = &self.cells[idx];
+                    if needs_reset {
+                        let _ = write!(output, "\x1b[0m");
+                        current_fg = None;
+                        current_bg = None;
+                        current_bold = false;
+                        current_underline = false;
+                    }
 
-                // Handle style changes
-                let mut style_changed = false;
+                    if cell.bold && !current_bold {
+                        let _ = write!(output, "\x1b[1m");
+                        current_bold = true;
+                    }
 
-                // Check if we need to reset (going from styled to unstyled)
-                let needs_reset = (current_bold && !cell.bold)
-                    || (current_underline && !cell.underline)
-                    || (current_fg.is_some() && cell.fg.is_none())
-                    || (current_bg.is_some() && cell.bg.is_none());
+                    if cell.underline && !current_underline {
+                        let _ = write!(output, "\x1b[4m");
+                        current_underline = true;
+                    }
 
-                if needs_reset {
-                    let _ = write!(output, "\x1b[0m");
-                    current_fg = None;
-                    current_bg = None;
-                    current_bold = false;
-                    current_underline = false;
-                    style_changed = true;
+                    if cell.fg != current_fg
+                        && let Some(color) = cell.fg
+                    {
+                        write_fg_color(&mut output, color);
+                        current_fg = cell.fg;
+                    }
+
+                    if cell.bg != current_bg
+                        && let Some(color) = cell.bg
+                    {
+                        write_bg_color(&mut output, color);
+                        current_bg = cell.bg;
+                    }
+
+                    output.push(cell.ch);
                 }
-
-                // Apply bold if needed
-                if cell.bold && !current_bold {
-                    let _ = write!(output, "\x1b[1m");
-                    current_bold = true;
-                    style_changed = true;
-                }
-
-                // Apply underline if needed
-                if cell.underline && !current_underline {
-                    let _ = write!(output, "\x1b[4m");
-                    current_underline = true;
-                    style_changed = true;
-                }
-
-                // Apply foreground color if changed
-                if cell.fg != current_fg
-                    && cell.fg.is_some()
-                    && let Some(color) = cell.fg
-                {
-                    write_fg_color(&mut output, color);
-                    current_fg = cell.fg;
-                    style_changed = true;
-                }
-
-                // Apply background color if changed
-                if cell.bg != current_bg
-                    && cell.bg.is_some()
-                    && let Some(color) = cell.bg
-                {
-                    write_bg_color(&mut output, color);
-                    current_bg = cell.bg;
-                    style_changed = true;
-                }
-
-                let _ = style_changed; // Suppress warning
-                output.push(cell.ch);
             }
+
+            // Erase whatever the previous frame left beyond this row's content.
+            // On BCE terminals `\x1b[K` paints with the current background, so
+            // drop the style first.
+            if current_fg.is_some() || current_bg.is_some() || current_bold || current_underline {
+                let _ = write!(output, "\x1b[0m");
+                current_fg = None;
+                current_bg = None;
+                current_bold = false;
+                current_underline = false;
+            }
+            let _ = write!(output, "\x1b[K");
         }
 
-        // Reset all attributes at the end
-        let _ = write!(output, "\x1b[0m");
-
-        output
-    }
-
-    /// Render the buffer for fullscreen mode (starting at row 0).
-    pub fn render_fullscreen(&self) -> String {
-        let mut output = String::with_capacity((self.width as usize + 20) * self.height as usize);
-
-        // Move to top-left and clear screen
-        let _ = write!(output, "\x1b[H\x1b[2J");
-
-        // Track current style state
-        let mut current_fg: Option<Color> = None;
-        let mut current_bg: Option<Color> = None;
-        let mut current_bold = false;
-        let mut current_underline = false;
-
-        for y in 0..self.height {
-            // Move cursor to start of line
-            let _ = write!(output, "\x1b[{};1H", y + 1);
-
-            for x in 0..self.width {
-                let idx = (y as usize) * (self.width as usize) + (x as usize);
-                let cell = &self.cells[idx];
-
-                // Check if we need to reset
-                let needs_reset = (current_bold && !cell.bold)
-                    || (current_underline && !cell.underline)
-                    || (current_fg.is_some() && cell.fg.is_none())
-                    || (current_bg.is_some() && cell.bg.is_none());
-
-                if needs_reset {
-                    let _ = write!(output, "\x1b[0m");
-                    current_fg = None;
-                    current_bg = None;
-                    current_bold = false;
-                    current_underline = false;
-                }
-
-                if cell.bold && !current_bold {
-                    let _ = write!(output, "\x1b[1m");
-                    current_bold = true;
-                }
-
-                if cell.underline && !current_underline {
-                    let _ = write!(output, "\x1b[4m");
-                    current_underline = true;
-                }
-
-                if cell.fg != current_fg
-                    && cell.fg.is_some()
-                    && let Some(color) = cell.fg
-                {
-                    write_fg_color(&mut output, color);
-                    current_fg = cell.fg;
-                }
-
-                if cell.bg != current_bg
-                    && cell.bg.is_some()
-                    && let Some(color) = cell.bg
-                {
-                    write_bg_color(&mut output, color);
-                    current_bg = cell.bg;
-                }
-
-                output.push(cell.ch);
-            }
+        if changed {
+            // Reset attributes and park the cursor on the prompt row, where a
+            // visible cursor belongs.
+            let _ = write!(output, "\x1b[0m\x1b[{};1H", start_row + 1);
         }
-
-        // Reset all attributes at the end
-        let _ = write!(output, "\x1b[0m");
 
         output
     }
@@ -627,8 +593,8 @@ mod tests {
         assert!(output.contains("\x1b["));
         // Should contain the text
         assert!(output.contains("hello"));
-        // Should end with reset
-        assert!(output.ends_with("\x1b[0m"));
+        // Should reset attributes before parking the cursor at the end
+        assert!(output.contains("\x1b[0m"));
     }
 
     #[test]
@@ -641,5 +607,81 @@ mod tests {
         // Should start with home and clear
         assert!(output.starts_with("\x1b[H\x1b[2J"));
         assert!(output.contains("test"));
+    }
+
+    #[test]
+    fn render_diff_emits_nothing_for_identical_frames() {
+        let mut a = ScreenBuffer::new(20, 4);
+        a.put_str_plain(0, 1, "hello");
+        let mut b = ScreenBuffer::new(20, 4);
+        b.put_str_plain(0, 1, "hello");
+        assert!(a.render_diff(Some(&b), 5, false).is_empty());
+        assert!(a.render_diff(Some(&b), 0, true).is_empty());
+    }
+
+    #[test]
+    fn render_diff_reemits_only_the_changed_row() {
+        let mut prev = ScreenBuffer::new(20, 4);
+        prev.put_str_plain(0, 0, "> q");
+        prev.put_str_plain(0, 2, "beta");
+        let mut next = ScreenBuffer::new(20, 4);
+        next.put_str_plain(0, 0, "> q");
+        next.put_str_plain(0, 2, "gamma");
+
+        let out = next.render_diff(Some(&prev), 0, false);
+        // The third screen row is rewritten; the untouched prompt row is not.
+        assert!(
+            out.contains("\x1b[3;1H"),
+            "changed row must be moved to: {out:?}"
+        );
+        assert!(out.contains("gamma"));
+        assert!(
+            !out.contains("> q"),
+            "unchanged prompt row re-emitted: {out:?}"
+        );
+    }
+
+    #[test]
+    fn render_diff_clears_to_eol_instead_of_writing_trailing_blanks() {
+        let mut buf = ScreenBuffer::new(20, 1);
+        buf.put_str_plain(0, 0, "hi");
+        let out = buf.render_diff(None, 0, false);
+        assert!(
+            out.contains("hi\x1b[K"),
+            "expected clear-to-eol after content: {out:?}"
+        );
+        assert!(
+            !out.contains("hi "),
+            "trailing blanks must not be written: {out:?}"
+        );
+    }
+
+    #[test]
+    fn render_diff_dimension_mismatch_forces_a_full_repaint() {
+        let mut prev = ScreenBuffer::new(10, 2);
+        prev.put_str_plain(0, 0, "x");
+        let mut next = ScreenBuffer::new(20, 4);
+        next.put_str_plain(0, 0, "x");
+        let out = next.render_diff(Some(&prev), 0, false);
+        assert_eq!(
+            out.matches("\x1b[K").count(),
+            4,
+            "all four rows repaint: {out:?}"
+        );
+    }
+
+    #[test]
+    fn render_diff_fullscreen_clears_the_screen_only_on_full_repaints() {
+        let mut a = ScreenBuffer::new(20, 4);
+        a.put_str_plain(0, 0, "x");
+        let mut b = ScreenBuffer::new(20, 4);
+        b.put_str_plain(0, 0, "y");
+        assert!(a.render_diff(None, 0, true).starts_with("\x1b[H\x1b[2J"));
+        let steady = b.render_diff(Some(&a), 0, true);
+        assert!(
+            !steady.contains("\x1b[2J"),
+            "steady-state frame cleared the screen: {steady:?}"
+        );
+        assert!(steady.contains("y"));
     }
 }

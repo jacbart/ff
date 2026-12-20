@@ -427,9 +427,19 @@ async fn run_event_loop(
 
     // Create screen buffer for double-buffered rendering
     let mut screen_buffer = ScreenBuffer::new(term_width, anchor_height);
+    // The frame currently on screen; render_diff emits only rows that differ
+    // from it. `prev_valid` goes false whenever the screen is disturbed behind
+    // the renderer's back (resize, mode switch).
+    let mut prev_buffer = ScreenBuffer::new(term_width, anchor_height);
+    let mut prev_valid = false;
     let mut last_tui_height = anchor_height;
 
     'main: loop {
+        // Whether the ingest drain below stopped at the batch cap with more
+        // items still queued; if so, skip the event-poll wait so a fast
+        // producer is drained at full speed instead of 1000 items per 50 ms.
+        let mut more_items_pending = false;
+
         // Drain incoming items and commands
         if !receiver_exhausted {
             let mut batch_count = 0;
@@ -463,6 +473,7 @@ async fn run_event_loop(
                         }
                         batch_count += 1;
                         if batch_count >= MAX_BATCH_SIZE {
+                            more_items_pending = true;
                             break;
                         }
                     }
@@ -536,12 +547,13 @@ async fn run_event_loop(
         // occupy below the new bottom edge have to be wiped by hand.
         if !config.fullscreen && tui_height < last_tui_height {
             for row in tui_height..last_tui_height {
-                execute!(
+                crossterm::queue!(
                     &mut stdout,
                     MoveTo(0, original_cursor.1 + row),
                     Clear(ClearType::CurrentLine)
                 )?;
             }
+            stdout.flush()?;
             needs_redraw = true;
         }
         last_tui_height = tui_height;
@@ -725,14 +737,24 @@ async fn run_event_loop(
                 );
             }
 
-            // Render buffer to terminal in a single write
-            let rendered = if config.fullscreen {
-                screen_buffer.render_fullscreen()
+            // Render only the rows that changed since the last frame, in a
+            // single write.
+            let start = if config.fullscreen {
+                0
             } else {
-                screen_buffer.render(original_cursor.1)
+                original_cursor.1
             };
-            write!(stdout, "{}", rendered)?;
-            stdout.flush()?;
+            let rendered = screen_buffer.render_diff(
+                prev_valid.then_some(&prev_buffer),
+                start,
+                config.fullscreen,
+            );
+            if !rendered.is_empty() {
+                write!(stdout, "{}", rendered)?;
+                stdout.flush()?;
+            }
+            mem::swap(&mut screen_buffer, &mut prev_buffer);
+            prev_valid = true;
             needs_redraw = false;
 
             // Trigger preview on initial load / redraw
@@ -745,8 +767,14 @@ async fn run_event_loop(
             );
         }
 
-        // Handle input with timeout to allow stream processing
-        if event::poll(std::time::Duration::from_millis(50))? {
+        // Handle input with timeout to allow stream processing; while the
+        // producer is outrunning the batch cap, only peek at the queue.
+        let poll_timeout = if more_items_pending {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(50)
+        };
+        if event::poll(poll_timeout)? {
             let prev_cursor = fuzzy_finder.get_cursor_position();
             let prev_visible = preview_state.visible;
             let mut key_handled = false;
@@ -774,6 +802,7 @@ async fn run_event_loop(
                         // Repaint from scratch; nothing of ours sits below the
                         // fresh anchor, so the shrink-clear path stays quiet.
                         last_tui_height = 0;
+                        prev_valid = false;
                         needs_redraw = true;
                     }
                     Event::Key(key_event) => {
@@ -837,6 +866,7 @@ async fn run_event_loop(
                                 // Nothing of ours sits below the new anchor, so the
                                 // shrink-clear path has nothing to do on the next frame.
                                 last_tui_height = 0;
+                                prev_valid = false;
                                 needs_redraw = true;
                                 // Any still-queued events stay queued for the
                                 // next poll; the screens just changed under them.
@@ -1006,12 +1036,12 @@ fn anchor_inline<W: Write>(
     Ok(anchored)
 }
 
-/// Wipe `height` rows starting at `row`.
+/// Wipe `height` rows starting at `row`, in one write.
 fn clear_inline_rows<W: Write>(out: &mut W, row: u16, height: u16) -> io::Result<()> {
     for i in 0..height {
-        execute!(out, MoveTo(0, row + i), Clear(ClearType::CurrentLine))?;
+        crossterm::queue!(out, MoveTo(0, row + i), Clear(ClearType::CurrentLine))?;
     }
-    Ok(())
+    out.flush()
 }
 
 /// Trigger preview update if needed
@@ -1333,6 +1363,41 @@ fn draw_ansi_item_text(
 ) -> u16 {
     let mut col = start_col;
     let mut clean_idx: usize = 0;
+    // The match positions are ascending, so one advancing cursor replaces a
+    // scan of the whole vector per character.
+    let positions: &[usize] = match_positions
+        .map(|m| m.positions.as_slice())
+        .unwrap_or(&[]);
+    let mut pos_i: usize = 0;
+    let is_match = |clean_idx: usize, pos_i: &mut usize| {
+        while *pos_i < positions.len() && positions[*pos_i] < clean_idx {
+            *pos_i += 1;
+        }
+        positions.get(*pos_i) == Some(&clean_idx)
+    };
+
+    // Most items carry no ANSI at all; skip the parse and its allocations.
+    if !item.contains('\x1b') {
+        for ch in item.chars() {
+            if col >= max_col {
+                break;
+            }
+            let (fg, bold, underline) = if is_match(clean_idx, &mut pos_i) {
+                if is_cursor {
+                    (Some(Color::White), true, true)
+                } else {
+                    (base_fg, true, true)
+                }
+            } else {
+                (base_fg, base_bold, false)
+            };
+            buffer.put_char(col, row, ch, fg, base_bg, bold, underline);
+            col += 1;
+            clean_idx += 1;
+        }
+        return col;
+    }
+
     let parsed = parse_ansi_output(item);
     let segments = parsed.first().map(|l| l.as_slice()).unwrap_or(&[]);
 
@@ -1341,10 +1406,7 @@ fn draw_ansi_item_text(
             if col >= max_col {
                 break;
             }
-            let is_match = match_positions
-                .map(|m| m.positions.contains(&clean_idx))
-                .unwrap_or(false);
-            let (fg, bold, underline) = if is_match {
+            let (fg, bold, underline) = if is_match(clean_idx, &mut pos_i) {
                 if is_cursor {
                     (Some(Color::White), true, true)
                 } else {
