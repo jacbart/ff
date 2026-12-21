@@ -1076,6 +1076,11 @@ fn compute_layout(
 /// Scrolls when the cursor row is known and there is not enough space below it,
 /// or when it is unknown (`reserve_rows`) and the whole box has to be reserved
 /// at the bottom of the screen.
+///
+/// The scroll is emitted from the *last* row on purpose: a newline anywhere
+/// above it moves the cursor instead of scrolling, which would leave the anchor
+/// pointing above rows that are still on screen and never reached the
+/// scrollback.
 fn anchor_inline<W: Write>(
     out: &mut W,
     height: u16,
@@ -1090,6 +1095,13 @@ fn anchor_inline<W: Write>(
     };
     let mut anchored = cursor;
     if needed > 0 {
+        // A newline only *scrolls* from the last row; from anywhere above it
+        // the cursor just walks down. Emitting them from wherever the prompt
+        // happened to be therefore scrolled fewer rows than `needed` while the
+        // anchor below assumed all of them had, so the box was painted over
+        // rows that never reached the scrollback -- losing them for good. Move
+        // to the last row first and every newline is a real scroll.
+        execute!(out, MoveTo(0, term_height.saturating_sub(1)))?;
         for _ in 0..needed {
             writeln!(out)?;
         }
@@ -1747,6 +1759,58 @@ mod tests {
         assert_eq!(compute_layout(80, 20, false, true).available_height, 18);
         assert_eq!(compute_layout(80, 2, false, true).available_height, 1);
         assert_eq!(compute_layout(80, 1, false, true).available_height, 0);
+    }
+
+    /// `anchor_inline` writes to any `Write`, so the scroll it emits can be
+    /// inspected without a terminal. Returns the anchor and the raw bytes.
+    fn anchored(
+        height: u16,
+        term_height: u16,
+        reserve_rows: bool,
+        cursor: (u16, u16),
+    ) -> ((u16, u16), String) {
+        let mut out = Vec::new();
+        let at = anchor_inline(&mut out, height, term_height, reserve_rows, cursor).unwrap();
+        (at, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn anchor_inline_scrolls_from_the_last_row() {
+        // A prompt mid-screen with the box overrunning the bottom by 6 rows.
+        let (at, out) = anchored(12, 24, false, (0, 18));
+        assert_eq!(at, (0, 12));
+        assert_eq!(out.matches('\n').count(), 6);
+        // The whole bug was emitting those newlines from row 18, where the
+        // first five only walked the cursor down instead of scrolling. The
+        // move to the last row has to come first.
+        let to_last_row = out.find("\x1b[24;1H").expect("moved to the last row");
+        let first_newline = out.find('\n').expect("scrolled");
+        assert!(to_last_row < first_newline);
+    }
+
+    #[test]
+    fn anchor_inline_handles_a_prompt_already_on_the_last_row() {
+        // The case that worked by accident before, and must keep working.
+        let (at, out) = anchored(12, 24, false, (0, 23));
+        assert_eq!(at, (0, 12));
+        assert_eq!(out.matches('\n').count(), 11);
+    }
+
+    #[test]
+    fn anchor_inline_does_not_scroll_when_the_box_fits() {
+        let (at, out) = anchored(12, 24, false, (0, 5));
+        assert_eq!(at, (0, 5));
+        assert_eq!(out.matches('\n').count(), 0);
+    }
+
+    #[test]
+    fn anchor_inline_reserves_the_whole_box_when_the_cursor_is_unknown() {
+        // No reply to ESC[6n: reserve `height` rows at the bottom. This path
+        // under-scrolled the same way, and `MoveTo` needs no cursor knowledge.
+        let (at, out) = anchored(12, 24, true, (0, 0));
+        assert_eq!(at, (0, 12));
+        assert_eq!(out.matches('\n').count(), 12);
+        assert!(out.find("\x1b[24;1H").unwrap() < out.find('\n').unwrap());
     }
 
     #[test]
