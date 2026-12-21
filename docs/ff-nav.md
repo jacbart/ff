@@ -241,10 +241,12 @@ Ready-made widgets for zsh, bash, fish, nushell and tmux live in
 [`shell/`](../shell/); [`WORKFLOW.md`](WORKFLOW.md) covers how to source them and
 which default keys they displace.
 
-The one thing worth knowing before you wire anything up: bind `ff-nav` to run
-**inline in the pane**, not in a popup. Picking `.` means "cd here", and only a
-shell in that pane can act on it — see below. A popup works, but falls back to
-typing `cd <dir>` into the pane.
+The one thing worth knowing before you wire anything up: *where* `ff-nav` runs
+decides what picking `.` can do. Run inline in the pane — what the shell widgets
+do — there is a shell there to act on "cd here", so you get a real `cd`. A popup
+has no shell of its own, so `ff-nav` falls back to typing `cd <dir>` into the
+pane it was launched from. Both are supported, and the shipped tmux config uses
+each once: a popup on `prefix + C-f`, the widget's inline route on a bare `C-f`.
 
 ## How "cd here" reaches the caller
 

@@ -5,34 +5,40 @@
 #
 # then `tmux source-file ~/.tmux.conf`.
 #
-# prefix + C-f forwards a bare C-f to the pane, so the *shell widget* handles it
-# (see ff-nav.zsh / .bash / .fish / .nu). That indirection is deliberate: ff-nav
-# runs inline in the pane because picking "." means "cd here", and only the
-# shell in that pane can act on it. A display-popup has no shell of its own, so
-# ff-nav falls back to typing `cd <dir>` into the pane instead.
+# prefix + C-f opens ff-nav in a popup. Keep both flags: without
+# `-d '#{pane_current_path}'` the popup opens in $HOME rather than wherever you
+# were, and `--fullscreen --preview-auto` because a popup already owns its
+# window, so inline mode would leave the box floating in empty space.
 #
-# The cost is that a forwarded C-f reaches whatever is running when the pane is
-# not sitting at a shell prompt.
+# This is the *second* route to ff-nav, not the only one. The shell widgets bind
+# a bare C-f themselves (ff-nav.zsh / .bash / .fish / .nu) and tmux never sees
+# that key, so with one of them sourced you have both:
+#
+#   C-f at the prompt   inline in the pane   "." does a real cd
+#   prefix + C-f        fullscreen popup     "." types `cd <dir>` into the pane
+#
+# They differ because a popup has no shell of its own to report "cd here" to, so
+# ff-nav falls back to typing the command into the pane it was launched from.
+# What that buys is a key that still works when the pane is *not* sitting at a
+# shell prompt -- exactly where the forward below behaves badly.
 
 unbind C-f
-bind-key C-f send-keys C-f
+bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
+  "ff-nav --fullscreen --preview-auto"
 
-# If you have not wired up a shell widget, use the self-contained popup instead
-# of the forward above. Keep the `-d '#{pane_current_path}'`: without it popups
-# open in $HOME rather than wherever you were. `--fullscreen --preview-auto`
-# because a popup already owns its window, so inline mode would leave the box
-# floating in empty space.
+# To make prefix + C-f do the same thing a bare C-f does instead -- forward the
+# key to the pane and let the shell widget run ff-nav inline, so "." is a real
+# cd either way -- swap in this binding. It needs a widget sourced; with none,
+# the key does nothing.
 #
 # unbind C-f
-# bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
-#   "ff-nav --fullscreen --preview-auto"
+# bind-key C-f send-keys C-f
 
-# prefix + C-n opens your notes in a popup. This one is *not* commented out,
-# because a popup is a fine place for notes: the "." entry's "cd here" is beside
-# the point when you came to open a file, and a popup gives the editor a window
-# of its own.
+# prefix + C-n opens your notes in a popup too, and here the popup costs
+# nothing: the "." entry's "cd here" is beside the point when you came to open a
+# file, and a popup gives the editor a window of its own.
 #
-# There is deliberately no `-d` here, unlike the C-f popup above: tmux does not
+# There is deliberately no `-d` here, unlike the C-f binding above: tmux does not
 # expand `$NOTES_DIR` in `-d`, so the directory rides along as ff-nav's argument
 # inside `-E`, where the shell expands it. tmux also has to *have* the variable
 # -- it inherits the environment the server was started with, so add

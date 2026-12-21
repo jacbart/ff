@@ -15,16 +15,27 @@ in [`README.md`](../README.md) (`ff`) and [`ff-nav.md`](ff-nav.md) (`ff-nav`).
 | `C-r` | Fuzzy-search shell history, starting from whatever you had already typed. The query sits at the bottom with history above it, so `Up` walks back through time, and each row is syntax-highlighted for your shell. The picked command lands on the command line, ready to edit or run. |
 | `C-n` | Notes. An empty command line browses `$NOTES_DIR`; anything you have typed becomes the title of a new dated `.md` file, opened in your editor. |
 
-All three run **inline in the pane you are already in** — the box is drawn over a few
-rows above the prompt and then cleaned up, so nothing takes over the screen and
-nothing has to be torn down.
+All three widgets run **inline in the pane you are already in** — the box is
+drawn over a few rows above the prompt and then cleaned up, so nothing takes
+over the screen and nothing has to be torn down.
 
 For `C-f` that is load-bearing rather than cosmetic. Picking the `.` entry means
 "cd here", and a process cannot change its parent's directory. `ff-nav` writes
-the path to `$FF_NAV_CD_FILE` and the shell widget reads it back and cds. A
-popup has no shell of its own to report to, so from a popup `ff-nav` falls back
-to typing `cd <dir>` into the pane instead — which works, but leaves the command
-in your history and cannot be undone by a cancel. Run it in the pane.
+the path to `$FF_NAV_CD_FILE` and the shell widget reads it back and cds.
+
+The tmux bindings add a *second* route to `ff-nav` on `prefix + C-f`, and that
+one is a popup. Both can be live at once, because the widget binds a bare `C-f`
+that tmux never sees:
+
+| Key | Runs | Picking `.` |
+|---|---|---|
+| `C-f` at the prompt | inline in the pane | a real `cd` |
+| `prefix + C-f` | fullscreen popup | types `cd <dir>` into the pane |
+
+A popup has no shell of its own to report to, so from one `ff-nav` falls back to
+typing the command — which works, but leaves it in your history and cannot be
+undone by a cancel. What it buys is a key that still works when the pane is not
+sitting at a shell prompt.
 
 The ready-made widgets are in [`shell/`](../shell/):
 
@@ -122,25 +133,26 @@ Then `tmux source-file ~/.tmux.conf`. Use `source-file`, not `run` — `run`
 executes a shell script, and this is a tmux config file, so `run` on it silently
 binds nothing.
 
-This binds `prefix + C-f` to *forward a
-bare `C-f` to the pane*, so the shell widget is what actually runs — the same
-key does the same thing whether or not you went through the prefix. The cost is
-that a forwarded `C-f` reaches whatever is running when the pane is not at a
-shell prompt.
-
-If you would rather not wire up a shell widget at all, `shell/ff.tmux` carries a
-commented `display-popup` alternative. Two things matter there:
+This binds `prefix + C-f` to a `display-popup` running
+`ff-nav --fullscreen --preview-auto`. Two flags there are load-bearing:
 `-d '#{pane_current_path}'`, or the popup opens in `$HOME` instead of where you
-were; and `--fullscreen --preview-auto`, because a popup already owns its window
-and an inline box would float in the middle of it.
+were; and `--fullscreen`, because a popup already owns its window and an inline
+box would float in the middle of it. Picking `.` types `cd <dir>` into the pane
+rather than cd-ing — see the table above.
 
-It also binds `prefix + C-n` to a notes popup, and that one is *live* rather
-than commented: the `.`-means-cd problem does not apply when you came to open a
-file, and a popup gives your editor a window of its own. tmux has to know where
-the notes are, though — it inherits the environment the server started with, so
-add `set-environment -g NOTES_DIR ~/notes` if yours predates the variable. The
-popup only browses; creating a note from what you have typed needs a command
-line, which a popup does not have.
+If you would rather `prefix + C-f` do exactly what a bare `C-f` does, so `.` is a
+real `cd` either way, `shell/ff.tmux` carries a commented
+`bind-key C-f send-keys C-f` that forwards the key to the pane for the shell
+widget to handle. That needs a widget sourced, and a forwarded `C-f` reaches
+whatever is running when the pane is not at a shell prompt.
+
+It also binds `prefix + C-n` to a notes popup, where a popup costs nothing: the
+`.`-means-cd problem does not apply when you came to open a file, and a popup
+gives your editor a window of its own. tmux has to know where the notes are,
+though — it inherits the environment the server started with, so add
+`set-environment -g NOTES_DIR ~/notes` if yours predates the variable. The popup
+only browses; creating a note from what you have typed needs a command line,
+which a popup does not have.
 
 ## Notes
 
