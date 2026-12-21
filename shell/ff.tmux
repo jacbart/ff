@@ -44,6 +44,10 @@ bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
 # -- it inherits the environment the server was started with, so add
 # `set-environment -g NOTES_DIR ~/notes` if the server predates it.
 #
+# The `mkdir -p` is load-bearing, and matches what ff-notes.zsh does: ff-nav
+# exits 1 on a directory that is not there, which in a popup is a flicker and no
+# readable error. First run of a fresh notes dir would hit that every time.
+#
 # A popup has no command line, so this half only browses. Creating a note from
 # what you have typed is the shell widget's job (ff-notes.zsh / .bash / .fish /
 # .nu); to route prefix + C-n there instead, swap the binding for:
@@ -51,7 +55,8 @@ bind-key C-f display-popup -y 55% -h 75% -w 75% -E -d '#{pane_current_path}' \
 #   bind-key C-n send-keys C-n
 unbind C-n
 bind-key C-n display-popup -y 55% -h 75% -w 75% -E \
-  "ff-nav --fullscreen --preview-auto \"\${NOTES_DIR:-\$HOME/notes}\""
+  "d=\"\${NOTES_DIR:-\$HOME/notes}\"; mkdir -p -- \"\$d\" \
+    && ff-nav --fullscreen --preview-auto \"\$d\""
 
 # Let C-h/C-j/C-k/C-l fall through to ff and ff-nav instead of switching panes,
 # so the finder keeps its own bindings while it is on screen. Drop this block if

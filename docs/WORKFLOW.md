@@ -149,10 +149,14 @@ whatever is running when the pane is not at a shell prompt.
 It also binds `prefix + C-n` to a notes popup, where a popup costs nothing: the
 `.`-means-cd problem does not apply when you came to open a file, and a popup
 gives your editor a window of its own. tmux has to know where the notes are,
-though — it inherits the environment the server started with, so add
-`set-environment -g NOTES_DIR ~/notes` if yours predates the variable. The popup
-only browses; creating a note from what you have typed needs a command line,
-which a popup does not have.
+though — it inherits the environment the server started with, so an unset
+`$NOTES_DIR` there means the popup falls back to `~/notes` even when your shell
+knows better; `set-environment -g NOTES_DIR ~/notes` fixes a server that
+predates the variable. Like the shell widget, the popup `mkdir -p`s the
+directory first — `ff-nav` exits 1 on a directory that is not there, and in a
+popup that is a flicker with no readable error. The popup only browses; creating
+a note from what you have typed needs a command line, which a popup does not
+have.
 
 ## Notes
 
