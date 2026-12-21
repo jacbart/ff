@@ -145,9 +145,12 @@ async fn test_read_input_from_file_with_tabs() {
     let temp_file = "test_tabs_file.txt";
     std::fs::write(temp_file, "item1\titem2").unwrap();
 
+    // A tab becomes a single space: `ScreenBuffer` holds one char per cell and
+    // writes it verbatim, so a real tab would advance the terminal to the next
+    // tab stop and shift every column after it, preview divider included.
     let result = read_input(temp_file).await;
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), vec!["item1\titem2"]);
+    assert_eq!(result.unwrap(), vec!["item1 item2"]);
 
     // Clean up
     std::fs::remove_file(temp_file).unwrap();
@@ -221,9 +224,12 @@ async fn test_read_input_from_file_with_binary_content() {
     let binary_content = vec![0xFF, 0xFE, 0x00, 0x01]; // Invalid UTF-8 sequence
     std::fs::write(temp_file, binary_content).unwrap();
 
+    // Decoding is lossy now rather than fatal: one log file carrying a binary
+    // payload must cost replacement characters, not the whole file. The NUL and
+    // SOH are dropped as unprintable, leaving just the replacements.
     let result = read_input(temp_file).await;
-    // This should fail due to invalid UTF-8
-    assert!(result.is_err());
+    assert!(result.is_ok());
+    assert_eq!(result.unwrap(), vec!["\u{fffd}\u{fffd}"]);
 
     // Clean up
     std::fs::remove_file(temp_file).unwrap();

@@ -141,6 +141,56 @@ fn filter_mode_reads_piped_stdin() {
     assert_eq!(stdout(&output), "banana\n");
 }
 
+/// `--filter` used to abandon the entire run with "stream did not contain valid
+/// UTF-8" when a single byte was bad. Decoding is lossy now, so the surrounding
+/// lines still come through.
+#[test]
+fn filter_mode_survives_invalid_utf8_on_stdin() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ff"))
+        .args(["--logs", "--filter", "line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn ff");
+
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"line one\nline \xff\xfe two\nline three\n")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("wait for ff");
+    assert!(output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("line one"), "got {out:?}");
+    assert!(out.contains("line three"), "got {out:?}");
+    assert_eq!(out.lines().count(), 3, "got {out:?}");
+}
+
+/// Tabs and carriage returns would otherwise reach the terminal verbatim and
+/// shift every column after them, including the preview divider.
+#[test]
+fn filter_mode_strips_control_characters_from_stdin() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ff"))
+        .args(["--filter", "col"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn ff");
+
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"col\tone\ttabbed\nignored\n")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("wait for ff");
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "col one tabbed\n");
+}
+
 #[test]
 fn filter_mode_prints_file_line_numbers() {
     let dir = TempDir::new().unwrap();

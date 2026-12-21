@@ -165,3 +165,42 @@ async fn bench_streaming_ingest() {
         );
     }
 }
+
+/// The producer-side sanitiser, on the same path as `detect_level`.
+///
+/// Two corpora, because the fast path is the one that matters: real input is
+/// almost all frame-safe, and only the dirty corpus pays for a rebuild.
+#[cfg(feature = "input")]
+#[tokio::test]
+#[ignore = "performance benchmark"]
+async fn bench_sanitize_line() {
+    let count = 100_000;
+
+    let clean: Vec<Vec<u8>> = (0..count)
+        .map(|i| format!("2026-12-21T10:00:00Z INFO request {i} handled in 12ms\n").into_bytes())
+        .collect();
+    // Tabs, a carriage return, stray C0 bytes and ANSI colour -- the shapes a
+    // container log actually produces.
+    let dirty: Vec<Vec<u8>> = (0..count)
+        .map(|i| match i % 4 {
+            0 => format!("go\tstyle\ttabs\tfield {i}\n").into_bytes(),
+            1 => format!("progress {i}\rprogress {i} done\n").into_bytes(),
+            2 => format!("\x01\x00\x00\x00\x00\x00\x00\x0cframed {i}\n").into_bytes(),
+            _ => format!("\x1b[32mINFO\x1b[0m coloured line {i}\n").into_bytes(),
+        })
+        .collect();
+
+    for (label, corpus) in [("clean", &clean), ("dirty", &dirty)] {
+        let start = Instant::now();
+        let mut bytes = 0usize;
+        for raw in corpus {
+            bytes += ff::input::sanitize_line(raw).len();
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "sanitize_line[{label:>5}] lines={count:>7}  total={:>8.1}ms  per_line={:>6}ns  bytes={bytes}",
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_nanos() / count as u128,
+        );
+    }
+}
