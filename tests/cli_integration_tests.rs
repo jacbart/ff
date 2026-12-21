@@ -259,6 +259,33 @@ fn bottom_rejects_a_value() {
 }
 
 #[test]
+fn highlight_does_not_touch_what_is_printed() {
+    // The whole point of highlighting at draw time: the item keeps the text it
+    // arrived with, so a picked row never carries an escape onto the command
+    // line.
+    let output = ff(&[
+        "--highlight",
+        "zsh",
+        "--filter",
+        "commit",
+        "git commit -m x",
+    ]);
+
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    assert_eq!(stdout(&output), "git commit -m x\n");
+    assert!(!stdout(&output).contains('\x1b'));
+}
+
+#[test]
+fn highlight_rejects_an_unknown_shell() {
+    let output = ff(&["--highlight", "powershell", "--filter", "a", "apple"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("powershell"), "stderr: {stderr}");
+}
+
+#[test]
 fn filter_mode_exits_cleanly_when_stdout_closes_early() {
     // `ff --filter … | head` closes the pipe early. Writing to it must not
     // panic with "failed printing to stdout".

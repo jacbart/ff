@@ -33,6 +33,9 @@ pub fn print_usage() {
     eprintln!(
         "  -b, --bottom                   Prompt on the last row, list above it (Up walks away\n                                 from the prompt)"
     );
+    eprintln!(
+        "      --highlight <shell>        Syntax-highlight items as shell code\n                                 (sh, bash, zsh, fish, nu)"
+    );
     eprintln!("      --help-text                Show the keyboard help inside the TUI");
     eprintln!("  -h, --help                     Show this help message");
     eprintln!("  -V, --version                  Show version information");
@@ -55,6 +58,7 @@ pub fn print_usage() {
     eprintln!("  journalctl -fu nginx | ff --logs   Follow a unit's log, formatted in the preview");
     eprintln!("  history | ff -q 'git co'       Open with the query already typed");
     eprintln!("  history | ff -q 'git co' -b    Prefilled, fzf-style bottom prompt");
+    eprintln!("  fc -rln 1 | ff --highlight zsh Shell history, syntax-highlighted");
 }
 
 #[cfg(test)]

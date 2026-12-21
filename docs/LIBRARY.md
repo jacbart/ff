@@ -109,6 +109,8 @@ let config = TuiConfig {
     initial_query: String::new(),
     // Prompt on top; `true` moves it to the last row, list above.
     bottom: false,
+    // Plain rows; `ShellDialect::parse("zsh")` highlights them as shell.
+    highlight: None,
     // Previews rendered by earlier resumable runs; default to start cold.
     preview_cache: ff::PreviewCache::default(),
 };

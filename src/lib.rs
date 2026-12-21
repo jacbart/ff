@@ -152,6 +152,20 @@ pub use tui::create_items_channel;
 #[cfg(feature = "tui")]
 pub use tui::TuiConfig;
 
+/// Shell dialect for [`TuiConfig::highlight`], which syntax-highlights item
+/// text as it is drawn.
+///
+/// # Example
+/// ```no_run
+/// use ff::{ShellDialect, TuiConfig};
+/// let config = TuiConfig {
+///     highlight: ShellDialect::parse("zsh"),
+///     ..TuiConfig::with_height(10)
+/// };
+/// ```
+#[cfg(feature = "tui")]
+pub use tui::ShellDialect;
+
 /// Per-item indicator that can be displayed alongside items.
 ///
 /// # Example

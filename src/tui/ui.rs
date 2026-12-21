@@ -8,6 +8,7 @@ use crate::tui::preview::{
     LOGS_SENTINEL, PreviewResult, PreviewState, PreviewTask, PreviewUpdate, build_preview_command,
     match_rule, parse_ansi_output, render_preview_to_buffer, spawn_preview_task,
 };
+use crate::tui::shellsyntax::{ShellDialect, ShellHighlighter, SyntaxSpan};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event},
@@ -163,6 +164,13 @@ pub struct TuiConfig {
     /// so `Up` walks away from the prompt, the way it does at a bare shell
     /// prompt. That is what the `C-r` history widget wants.
     pub bottom: bool,
+    /// Shell dialect to syntax-highlight item text as, or `None` for plain
+    /// rows.
+    ///
+    /// Highlighting is applied when a row is *drawn*: the stored item keeps the
+    /// text it arrived with, so matching, `--filter` and stdout are untouched
+    /// by it. The `C-r` widgets pass their own shell.
+    pub highlight: Option<ShellDialect>,
     /// Previews rendered by earlier runs of this config.
     ///
     /// The resumable entry points seed the pane from it and write it back on
@@ -188,6 +196,7 @@ impl Default for TuiConfig {
             prompt: None,
             initial_query: String::new(),
             bottom: false,
+            highlight: None,
             preview_cache: crate::tui::preview::PreviewCache::default(),
         }
     }
@@ -501,6 +510,11 @@ async fn run_event_loop(
     let (preview_tx, preview_rx) = std::sync::mpsc::channel::<PreviewUpdate>();
     let mut preview_task: Option<PreviewTask> = None;
 
+    // Syntax highlighting state: one lexer and one span buffer for the whole
+    // run, refilled per drawn row.
+    let mut highlighter = config.highlight.map(ShellHighlighter::new);
+    let mut syntax_spans: Vec<SyntaxSpan> = Vec::new();
+
     // Spinner animation state
     let mut spinner_frame: usize = 0;
     let mut last_spinner_update = Instant::now();
@@ -755,6 +769,17 @@ async fn run_event_loop(
                     };
                     let indicator = item_indicators.get(original_index, item);
 
+                    // Lexed per drawn row into one reused buffer, so a screen
+                    // of rows costs no allocation. An item that carries its own
+                    // ANSI is left alone -- `draw_ansi_item_text` ignores spans
+                    // on that path anyway.
+                    match highlighter.as_mut() {
+                        Some(h) if !item.contains('\x1b') => {
+                            h.highlight_into(item, &mut syntax_spans)
+                        }
+                        _ => syntax_spans.clear(),
+                    }
+
                     draw_item_with_indicator_to_buffer_left(
                         &mut screen_buffer,
                         row,
@@ -765,6 +790,7 @@ async fn run_event_loop(
                         indicator,
                         spinner_frame,
                         left_width,
+                        &syntax_spans,
                     );
                 }
             }
@@ -1359,6 +1385,11 @@ struct RowWriter<'a> {
     /// Ascending, so one advancing cursor replaces a scan per character.
     positions: &'a [usize],
     pos_i: usize,
+    /// Syntax spans over the same clean text, also ascending and
+    /// non-overlapping, walked with a second cursor. Empty when highlighting is
+    /// off or the item carries its own ANSI.
+    spans: &'a [SyntaxSpan],
+    span_i: usize,
     /// Set once a character had to be dropped at the right edge.
     truncated: bool,
 }
@@ -1371,6 +1402,7 @@ impl<'a> RowWriter<'a> {
         max_col: u16,
         offset: usize,
         positions: &'a [usize],
+        spans: &'a [SyntaxSpan],
     ) -> Self {
         Self {
             buffer,
@@ -1381,6 +1413,8 @@ impl<'a> RowWriter<'a> {
             clean_idx: 0,
             positions,
             pos_i: 0,
+            spans,
+            span_i: 0,
             truncated: false,
         }
     }
@@ -1390,6 +1424,18 @@ impl<'a> RowWriter<'a> {
             self.pos_i += 1;
         }
         self.positions.get(self.pos_i) == Some(&self.clean_idx)
+    }
+
+    /// Colour the syntax gives this character, if any.
+    fn syntax_color(&mut self) -> Option<Color> {
+        while let Some(span) = self.spans.get(self.span_i) {
+            if span.start + span.len <= self.clean_idx {
+                self.span_i += 1;
+            } else {
+                return (span.start <= self.clean_idx).then(|| span.kind.color());
+            }
+        }
+        None
     }
 
     /// Draw one character. Returns `false` once the row is full, so the caller
@@ -1416,7 +1462,9 @@ impl<'a> RowWriter<'a> {
         let (fg, bold, underline) = if self.is_match() {
             (Some(MATCH_COLOR), true, underline)
         } else {
-            (fg, bold, underline)
+            // Syntax overrides the row's base colour but never a match: seeing
+            // what matched outranks seeing what is a string.
+            (self.syntax_color().or(fg), bold, underline)
         };
         self.buffer
             .put_char(self.col, self.row, ch, fg, bg, bold, underline);
@@ -1470,6 +1518,7 @@ fn draw_ansi_item_text(
     base_fg: Option<Color>,
     base_bold: bool,
     match_positions: Option<&crate::fuzzy::finder::MatchPositions>,
+    syntax: &[SyntaxSpan],
 ) -> u16 {
     let positions: &[usize] = match_positions
         .map(|m| m.positions.as_slice())
@@ -1484,7 +1533,7 @@ fn draw_ansi_item_text(
             Some(first) => hscroll_offset(Some(*first), item.chars().count(), width),
             None => 0,
         };
-        let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions);
+        let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions, syntax);
         for ch in item.chars() {
             if !writer.push(ch, base_fg, None, base_bold, false) {
                 break;
@@ -1503,7 +1552,11 @@ fn draw_ansi_item_text(
         None => 0,
     };
 
-    let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions);
+    // No syntax spans on this path: the item brought its own colours, which are
+    // the author's intent, and the spans were lexed from the text *with* the
+    // escapes still in it, so their indices would not line up with the clean
+    // characters the segments yield.
+    let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions, &[]);
     'segments: for (text, seg_fg, seg_bg, seg_bold, seg_underline) in segments {
         for ch in text.chars() {
             if !writer.push(
@@ -1532,6 +1585,7 @@ fn draw_item_with_indicator_to_buffer_left(
     indicator: Option<&ItemIndicator>,
     spinner_frame: usize,
     max_col: u16,
+    syntax: &[SyntaxSpan],
 ) {
     // Column 0 is the cursor gutter on every row, so everything to its right
     // lines up whether the cursor is here or not. A bar rather than a filled
@@ -1637,6 +1691,7 @@ fn draw_item_with_indicator_to_buffer_left(
         base_fg,
         base_bold,
         match_positions,
+        syntax,
     );
 
     // The trailing column is right-aligned and dimmed. Nothing was painted
@@ -1657,6 +1712,7 @@ fn draw_item_with_indicator_to_buffer_left(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::shellsyntax::TokenKind;
 
     #[test]
     fn indicators_are_keyed_by_index_and_overridden_by_text() {
@@ -2228,6 +2284,7 @@ mod tests {
             Some(&decorated("1.2K")),
             0,
             40,
+            &[],
         );
 
         // Cursor gutter, glyph, space, name -- then the column flush against
@@ -2261,6 +2318,7 @@ mod tests {
             Some(&decorated("  1.2K  Dec 14 11:03")),
             0,
             24,
+            &[],
         );
 
         let row: String = row_text(&buffer, 0).chars().take(24).collect();
@@ -2289,6 +2347,7 @@ mod tests {
             Some(&decorated("1.2K")),
             0,
             40,
+            &[],
         );
 
         // "no" is recolored, the "t" after it keeps the decoration's color.
@@ -2312,6 +2371,7 @@ mod tests {
             Some(&decorated("1.2K")),
             0,
             40,
+            &[],
         );
 
         assert_eq!(buffer.cell(0, 0).unwrap().ch, CURSOR_BAR);
@@ -2343,6 +2403,7 @@ mod tests {
                 None,
                 0,
                 20,
+                &[],
             );
         }
         assert_eq!(buffer.cell(0, 0).unwrap().ch, CURSOR_BAR);
@@ -2350,6 +2411,70 @@ mod tests {
         assert!(buffer.cell(3, 0).unwrap().bold);
         assert_eq!(buffer.cell(3, 0).unwrap().fg, None);
         assert!(!buffer.cell(3, 1).unwrap().bold);
+    }
+
+    #[test]
+    fn syntax_colours_a_row_and_a_match_still_wins() {
+        let mut spans = Vec::new();
+        ShellHighlighter::new(ShellDialect::Posix).highlight_into("cargo test", &mut spans);
+        // Query "carg": the match covers part of the command word, so the two
+        // colour sources overlap on purpose.
+        let matches = crate::fuzzy::finder::MatchPositions {
+            positions: vec![0, 1, 2, 3],
+            score: 0,
+        };
+        let mut buffer = ScreenBuffer::new(20, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "cargo test",
+            false,
+            false,
+            Some(&matches),
+            None,
+            0,
+            20,
+            &spans,
+        );
+
+        // Gutter, two indicator columns, then "cargo test" from column 3.
+        // `carg` matched; the `o` after it falls back to the command colour.
+        for col in 3..7 {
+            assert_eq!(
+                buffer.cell(col, 0).unwrap().fg,
+                Some(MATCH_COLOR),
+                "col {col}"
+            );
+        }
+        assert_eq!(
+            buffer.cell(7, 0).unwrap().fg,
+            Some(TokenKind::Command.color())
+        );
+        // `test` is an argument: no span, so no colour.
+        assert_eq!(buffer.cell(9, 0).unwrap().fg, None);
+    }
+
+    #[test]
+    fn an_item_with_its_own_ansi_keeps_it_over_the_syntax() {
+        // Spans are lexed from text that still has the escapes in it, so their
+        // indices would not line up; the ANSI path ignores them outright.
+        let mut spans = Vec::new();
+        ShellHighlighter::new(ShellDialect::Posix)
+            .highlight_into("\x1b[31mls\x1b[0m -l", &mut spans);
+        let mut buffer = ScreenBuffer::new(20, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            "\x1b[31mls\x1b[0m -l",
+            false,
+            false,
+            None,
+            None,
+            0,
+            20,
+            &spans,
+        );
+        assert_eq!(buffer.cell(3, 0).unwrap().fg, Some(Color::Red));
     }
 
     #[test]
@@ -2392,6 +2517,7 @@ mod tests {
             None,
             0,
             40,
+            &[],
         );
 
         let row = row_text(&buffer, 0);

@@ -13,13 +13,16 @@
 #
 # `--bottom` puts the query on the last row with history climbing above it, so
 # Up walks back through time exactly the way a bare Up at the prompt does.
+# `--highlight` colours each row as zsh code -- command, flags, strings,
+# variables, keywords -- at *draw* time, so the line you pick is still the plain
+# text you typed. Drop the flag for plain rows.
 
 function ff-history-widget() {
   local selected
   # fc -rln lists newest first; awk drops repeats, keeping the newest copy.
   # An empty $BUFFER passes --query '', which is the same as not passing it.
   selected=$(fc -rln 1 | awk '!seen[$0]++' \
-    | ff --query "$BUFFER" --bottom --height-percentage 40 --prompt 'history> ')
+    | ff --query "$BUFFER" --highlight zsh --bottom --height-percentage 40 --prompt 'history> ')
   [[ -n $selected ]] && BUFFER=$selected && CURSOR=${#BUFFER}
   # The box is drawn over the prompt row, so reset-prompt has to run on every
   # path out or the prompt stays erased. That rules out returning early on ff's

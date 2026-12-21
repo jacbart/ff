@@ -48,6 +48,8 @@ pub struct RunOptions {
     pub prompt: Option<String>,
     /// Query the TUI starts with; `None` starts unfiltered
     pub query: Option<String>,
+    /// Shell dialect to syntax-highlight items as; `None` draws them plain
+    pub highlight: Option<crate::tui::ShellDialect>,
     /// Draw the prompt at the bottom with the list above it, fzf-style
     pub bottom: bool,
     /// Log mode: the built-in log preview, plus rows tinted by severity
@@ -187,6 +189,19 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 "query" => {
                     let value = take_value(args, &mut idx, inline, "Missing text after --query")?;
                     parsed.options.query = Some(value);
+                }
+                "highlight" => {
+                    let value =
+                        take_value(args, &mut idx, inline, "Missing shell after --highlight")?;
+                    match crate::tui::ShellDialect::parse(&value) {
+                        Some(dialect) => parsed.options.highlight = Some(dialect),
+                        None => {
+                            return Err(format!(
+                                "Unknown shell for --highlight: '{value}' (expected one of: {})",
+                                crate::tui::ShellDialect::NAMES
+                            ));
+                        }
+                    }
                 }
                 "filter" => {
                     let value = take_value(args, &mut idx, inline, "Missing query after --filter")?;
@@ -603,6 +618,43 @@ mod tests {
         assert!(!parse(&["ff", "apple"]).options.bottom);
     }
 
+    #[test]
+    fn highlight_flag_takes_a_shell_name() {
+        use crate::tui::ShellDialect;
+        assert_eq!(
+            parse(&["ff", "--highlight", "zsh", "apple"])
+                .options
+                .highlight,
+            Some(ShellDialect::Posix)
+        );
+        assert_eq!(
+            parse(&["ff", "--highlight=fish", "apple"])
+                .options
+                .highlight,
+            Some(ShellDialect::Fish)
+        );
+        assert_eq!(parse(&["ff", "apple"]).options.highlight, None);
+    }
+
+    #[test]
+    fn detects_an_unknown_highlight_shell() {
+        // The message has to name what is accepted; a typo here is silent
+        // otherwise, since the rows simply come out plain.
+        let args = to_args(&["ff", "--highlight", "powershell", "file.txt"]);
+        match plan_cli_action(&args) {
+            CliAction::Error(message) => {
+                assert!(message.contains("powershell"), "{message}");
+                assert!(message.contains("zsh"), "{message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detects_missing_highlight_shell() {
+        let args = to_args(&["ff", "file.txt", "--highlight"]);
+        assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
+    }
     #[test]
     fn bottom_flag_takes_no_value() {
         let args = to_args(&["ff", "--bottom=yes", "file.txt"]);

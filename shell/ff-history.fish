@@ -13,6 +13,9 @@
 #
 # `--bottom` puts the query on the last row with history climbing above it, so
 # Up walks back through time exactly the way a bare Up at the prompt does.
+# `--highlight` colours each row as fish code -- command, flags, strings,
+# variables, keywords -- at *draw* time, so the line you pick is still the plain
+# text you typed. Drop the flag for plain rows.
 
 function ff-history-widget --description 'Search shell history with ff'
     # `string collect --allow-empty` is load-bearing: a command substitution that
@@ -26,7 +29,7 @@ function ff-history-widget --description 'Search shell history with ff'
     # the pipe this reads history from, and ff would exit with "Missing required
     # argument". ff reopens /dev/tty itself once piped stdin is consumed, which
     # is what keeps the keyboard working.
-    set -l selected (history | ff --query $query --bottom --height-percentage 40 --prompt 'history> ')
+    set -l selected (history | ff --query $query --highlight fish --bottom --height-percentage 40 --prompt 'history> ')
     # A cancel (ff exits 130) prints nothing, which is the same "leave the line
     # alone" the exit code would have signalled -- so no special case.
     if test -n "$selected"

@@ -34,6 +34,7 @@ three share the same engine and TUI.
 | `src/tui/buffer.rs` | `Cell`/`Style`/`ScreenBuffer`; double-buffered ANSI rendering. |
 | `src/tui/preview.rs` | Preview rules, command building/escaping, ANSI parsing, pane state. |
 | `src/tui/logview.rs` | The built-in log renderer: severity detection for rows, and JSON/syslog/logfmt/plain formatting, wrapped, for the pane. Pure — no I/O, no process. |
+| `src/tui/shellsyntax.rs` | Shell lexer behind `--highlight`: dialect-aware spans over the clean item text, applied when a row is drawn. Pure — no I/O, no process. |
 | `src/tui/layout.rs` | Cursor/size fallbacks via `stderr` queries and `stty`. |
 | `src/cli/mod.rs`, `src/fuzzy/mod.rs` | Module wiring only. |
 | `src/tui/mod.rs` | Module wiring plus the `tui` re-export surface (§5). |
@@ -145,6 +146,15 @@ also scrolls a row sideways through `hscroll_offset` when its first match falls
 past the right edge — without it a `--logs` stream showed identical truncated
 timestamp prefixes and no visible highlight at all. The scroll is a no-op for
 rows with no match, which is every row under an empty query.
+
+`--highlight` adds a third colour source to the same row. `RowWriter` walks the
+syntax spans with a second advancing cursor alongside the match positions, and
+the precedence is fixed: a matched character takes `MATCH_COLOR`, an unmatched
+one takes its syntax colour, and anything with neither falls back to the row's
+base colour. Seeing what matched outranks seeing what is a string. An item that
+arrived with its own ANSI keeps it and gets no spans at all — they are lexed
+from text that still has the escapes in it, so their indices would not line up
+with the characters the segments yield.
 
 When the feed disconnects, a `Loading` status becomes `Ready(ready_message)`; an
 explicit `Ready`/`Custom`/`Hidden` status set by the producer is left alone.

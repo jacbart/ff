@@ -58,6 +58,7 @@ fn build_tui_config(options: &RunOptions) -> TuiConfig {
         prompt: options.prompt.clone(),
         initial_query: options.query.clone().unwrap_or_default(),
         bottom: options.bottom,
+        highlight: options.highlight,
         preview_cache: Default::default(),
     }
 }

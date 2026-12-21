@@ -53,6 +53,7 @@ ff [OPTIONS] [INPUT]
 | `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
 | `-q`, `--query <text>` | Start with this query already typed; Esc clears it (TUI only) |
 | `-b`, `--bottom` | Prompt on the last row with the list above it, fzf-style (TUI only) |
+| `--highlight <shell>` | Syntax-highlight items as shell code: `sh`, `bash`, `zsh`, `fish`, `nu` (TUI only) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
 | `-V`, `--version` | Show version information |
