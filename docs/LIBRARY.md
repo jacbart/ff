@@ -111,6 +111,9 @@ let config = TuiConfig {
     bottom: false,
     // Plain rows; `ShellDialect::parse("zsh")` highlights them as shell.
     highlight: None,
+    // Stay on the newest item as items stream in, for live log sources.
+    // Any cursor move pauses it; End or Ctrl+T re-attaches to the tail.
+    follow: false,
     // Previews rendered by earlier resumable runs; default to start cold.
     preview_cache: ff::PreviewCache::default(),
 };

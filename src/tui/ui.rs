@@ -171,6 +171,18 @@ pub struct TuiConfig {
     /// text it arrived with, so matching, `--filter` and stdout are untouched
     /// by it. The `C-r` widgets pass their own shell.
     pub highlight: Option<ShellDialect>,
+    /// Keep the cursor on the newest item as items stream in.
+    ///
+    /// For live log sources (`docker logs -f`, `journalctl -f`): without it the
+    /// cursor stays on the first item while the list grows unseen below. Any
+    /// cursor move pauses following so a record can be read; `End` or `Ctrl+T`
+    /// re-attaches to the tail. Pausing never stops *ingest*, only the
+    /// auto-scroll, which is what lets `End` jump to the true tail.
+    ///
+    /// Setting this also orders results chronologically rather than by match
+    /// rank, so that the last row is always the newest item -- see
+    /// `FuzzyFinder::new_lean_chronological`.
+    pub follow: bool,
     /// Previews rendered by earlier runs of this config.
     ///
     /// The resumable entry points seed the pane from it and write it back on
@@ -197,6 +209,7 @@ impl Default for TuiConfig {
             initial_query: String::new(),
             bottom: false,
             highlight: None,
+            follow: false,
             preview_cache: crate::tui::preview::PreviewCache::default(),
         }
     }
@@ -432,7 +445,13 @@ async fn run_event_loop(
     // Lean mode: refiltering, sorting and highlight positions are deferred to
     // the reads below, so they are paid once per frame and only for the rows
     // actually drawn.
-    let mut fuzzy_finder = FuzzyFinder::new_lean(multi_select);
+    // A follow session orders by ingest order so the last row is always the
+    // newest item; see `FuzzyFinder::new_lean_chronological`.
+    let mut fuzzy_finder = if config.follow {
+        FuzzyFinder::new_lean_chronological(multi_select)
+    } else {
+        FuzzyFinder::new_lean(multi_select)
+    };
     // Seeding the query before any item has arrived is the cheap end of
     // `set_query`: there is nothing to match against yet, and the items that
     // stream in afterwards are filtered as they land, exactly as they would be
@@ -501,6 +520,15 @@ async fn run_event_loop(
     let mut items_buffer = Vec::new();
     let mut receiver_exhausted = false;
     let mut scroll_offset = 0;
+
+    // Auto-scroll: re-pin the cursor to the newest row each tick. Disarmed by
+    // any cursor move so a record can be read, re-armed by `End`/`Ctrl+T`.
+    // It never gates *ingest* -- items keep landing in the finder while paused,
+    // which is what lets `End` jump to the true tail.
+    let mut follow_armed = config.follow;
+    // `items_received` as of the moment follow was last disarmed, for the
+    // "N new" counter in the status line.
+    let mut follow_paused_at = 0usize;
 
     // Preview state, seeded with whatever earlier runs already rendered.
     let mut preview_state = PreviewState::with_cache(mem::take(&mut config.preview_cache));
@@ -599,6 +627,14 @@ async fn run_event_loop(
         // A burst of query edits is refiltered once, here, before anything
         // reads the results.
         fuzzy_finder.ensure_filtered().await;
+
+        // Follow the tail. Ordering is chronological in a follow session, so
+        // the last row is the newest item. The scroll clamp below pulls the
+        // viewport along, and `maybe_update_preview` picks the new record up,
+        // so this is the whole of auto-scroll.
+        if follow_armed && fuzzy_finder.move_cursor_to_last() {
+            needs_redraw = true;
+        }
 
         // Fresh dimensions every tick, so a resize never leaves the layout
         // math working against a stale width.
@@ -703,7 +739,7 @@ async fn run_event_loop(
                         if let Some(m) = msg.as_deref() {
                             col += screen_buffer
                                 .put_str(col, prompt_row, " ", None, None, false, false);
-                            screen_buffer.put_str(
+                            col += screen_buffer.put_str(
                                 col,
                                 prompt_row,
                                 m,
@@ -715,7 +751,7 @@ async fn run_event_loop(
                         } else if let Some(m) = config.loading_message.as_deref() {
                             col += screen_buffer
                                 .put_str(col, prompt_row, " ", None, None, false, false);
-                            screen_buffer.put_str(
+                            col += screen_buffer.put_str(
                                 col,
                                 prompt_row,
                                 m,
@@ -728,7 +764,7 @@ async fn run_event_loop(
                     }
                     GlobalStatus::Ready(msg) => {
                         if let Some(m) = msg.as_deref() {
-                            screen_buffer.put_str(
+                            col += screen_buffer.put_str(
                                 col,
                                 prompt_row,
                                 m,
@@ -740,9 +776,33 @@ async fn run_event_loop(
                         }
                     }
                     GlobalStatus::Custom(text) => {
-                        screen_buffer.put_str(col, prompt_row, text, None, None, false, false);
+                        col +=
+                            screen_buffer.put_str(col, prompt_row, text, None, None, false, false);
                     }
                     GlobalStatus::Hidden => {}
+                }
+            }
+
+            // Follow-mode badge. A dedicated segment rather than
+            // `GlobalStatus::Custom`, which belongs to the producer -- log mode
+            // would otherwise have to choose between a spinner and this. The
+            // "N new" count is the point of it: it says how far behind the tail
+            // you are, which is the whole reason to press End.
+            if config.follow || follow_armed || follow_paused_at > 0 {
+                let behind = items_received.saturating_sub(follow_paused_at);
+                let (badge, color) = if follow_armed {
+                    (" \u{25cf} follow".to_string(), Color::Green)
+                } else if behind > 0 {
+                    (
+                        format!(" \u{23f8} {behind} new \u{00b7} End"),
+                        Color::Yellow,
+                    )
+                } else {
+                    (" \u{23f8} paused \u{00b7} End".to_string(), Color::DarkGrey)
+                };
+                // Never at the cost of the query itself.
+                if col as usize + badge.chars().count() < left_width as usize {
+                    screen_buffer.put_str(col, prompt_row, &badge, Some(color), None, false, false);
                 }
             }
 
@@ -938,14 +998,22 @@ async fn run_event_loop(
                         needs_redraw = true;
                     }
                     Event::Key(key_event) => {
-                        match events::handle_async_key_event(
+                        let was_following = follow_armed;
+                        let action = events::handle_async_key_event(
                             &key_event,
                             &mut fuzzy_finder,
                             &mut preview_state,
                             config.bottom,
+                            &mut follow_armed,
                         )
-                        .await
-                        {
+                        .await;
+                        // Snapshot how far along the stream was when following
+                        // stopped, so the status line can say how many lines
+                        // have landed since.
+                        if was_following && !follow_armed {
+                            follow_paused_at = items_received;
+                        }
+                        match action {
                             Action::Continue => key_handled = true,
                             Action::ToggleFullscreen => {
                                 config.fullscreen = !config.fullscreen;
@@ -2061,6 +2129,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
 
@@ -2084,6 +2153,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
 
@@ -2109,6 +2179,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
 
@@ -2136,6 +2207,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
         assert_eq!(action1, crate::tui::controls::Action::Continue);
@@ -2147,6 +2219,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
         assert_eq!(action2, crate::tui::controls::Action::Exit);
@@ -2174,6 +2247,7 @@ mod tests {
             &mut finder,
             &mut PreviewState::new(),
             false,
+            &mut false,
         )
         .await;
 

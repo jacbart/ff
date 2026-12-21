@@ -30,6 +30,22 @@ fn rank(a: &ScoredMatch, b: &ScoredMatch) -> std::cmp::Ordering {
         .then_with(|| a.idx.cmp(&b.idx))
 }
 
+/// Ingest order: original index ascending.
+///
+/// What a follow session displays. Under an empty query [`rank`] already
+/// appends in index order, but under a live query it merges by score, so a
+/// newly arrived match can land anywhere in the list -- and "follow the newest
+/// line" stops meaning anything. Ordering chronologically makes the last row
+/// the newest *by construction*.
+///
+/// It also keeps a paused cursor still: with [`rank`], a new match merging in
+/// above the cursor shifts the record being read down a row while
+/// `cursor_position` stays put, so you end up reading a different line than the
+/// one you stopped on.
+fn by_index(a: &ScoredMatch, b: &ScoredMatch) -> std::cmp::Ordering {
+    a.idx.cmp(&b.idx)
+}
+
 /// Async fuzzy finder with streaming capabilities.
 ///
 /// Two modes share this type. *Eager* finders (`new`, `with_items_async`)
@@ -72,6 +88,9 @@ pub struct FuzzyFinder {
     pub(crate) multi_select: bool,
     query_cache: QueryCache,
     eager: bool,
+    /// Order results by ingest order rather than by match rank. Set once at
+    /// construction for a follow session; see [`by_index`].
+    chronological: bool,
     /// Lean mode: the query changed and `results` are stale.
     query_dirty: bool,
     scratch: PositionScratch,
@@ -110,6 +129,26 @@ impl FuzzyFinder {
         Self::with_mode(multi_select, false)
     }
 
+    /// A lean finder that orders results by ingest order instead of match rank.
+    ///
+    /// What `--follow` runs on: the last row is then always the newest item,
+    /// even under a live query. See the `by_index` comparator for why rank ordering cannot
+    /// express that. Chronological ordering is chosen once, here -- flipping it
+    /// at runtime would need a full re-sort of every result.
+    pub fn new_lean_chronological(multi_select: bool) -> Self {
+        let mut finder = Self::with_mode(multi_select, false);
+        finder.chronological = true;
+        finder
+    }
+
+    /// The comparator this finder's results are ordered by.
+    ///
+    /// A function pointer rather than a generic parameter: monomorphising every
+    /// sort twice would cost the binary-size budget for no benefit.
+    fn order(&self) -> fn(&ScoredMatch, &ScoredMatch) -> std::cmp::Ordering {
+        if self.chronological { by_index } else { rank }
+    }
+
     fn with_mode(multi_select: bool, eager: bool) -> Self {
         Self {
             stream: ItemStream::new(),
@@ -125,6 +164,7 @@ impl FuzzyFinder {
             multi_select,
             query_cache: HashMap::new(),
             eager,
+            chronological: false,
             query_dirty: false,
             scratch: PositionScratch::default(),
         }
@@ -305,13 +345,14 @@ impl FuzzyFinder {
         if k == 0 || self.sorted_len >= k {
             return;
         }
+        let cmp = self.order();
         if k + k >= len {
             // Not worth a partial sort; finish the job.
-            self.results.sort_unstable_by(rank);
+            self.results.sort_unstable_by(cmp);
             self.sorted_len = len;
         } else {
-            self.results.select_nth_unstable_by(k - 1, rank);
-            self.results[..k].sort_unstable_by(rank);
+            self.results.select_nth_unstable_by(k - 1, cmp);
+            self.results[..k].sort_unstable_by(cmp);
             self.sorted_len = k;
         }
     }
@@ -405,13 +446,14 @@ impl FuzzyFinder {
         if batch.is_empty() {
             return;
         }
-        batch.sort_unstable_by(rank);
+        let cmp = self.order();
+        batch.sort_unstable_by(cmp);
         self.ensure_sorted_full();
         let mut merged = Vec::with_capacity(self.results.len() + batch.len());
         let mut a = self.results.iter().copied().peekable();
         let mut b = batch.into_iter().peekable();
         while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
-            if rank(&x, &y).is_le() {
+            if cmp(&x, &y).is_le() {
                 merged.push(x);
                 a.next();
             } else {
@@ -473,6 +515,34 @@ impl FuzzyFinder {
         } else {
             false
         }
+    }
+
+    /// Put the cursor on the last row. Returns whether it moved.
+    ///
+    /// A display position, like [`move_cursor_clamped`](Self::move_cursor_clamped):
+    /// callers re-derive the original index through `get_original_index`. Under
+    /// a chronological finder the last row is the newest item, which is what
+    /// follow mode pins to. A no-op on an empty result set.
+    pub fn move_cursor_to_last(&mut self) -> bool {
+        let len = self.results.len();
+        if len == 0 {
+            return false;
+        }
+        let last = len - 1;
+        if self.cursor_position == last {
+            return false;
+        }
+        self.cursor_position = last;
+        true
+    }
+
+    /// Put the cursor on the first row. Returns whether it moved.
+    pub fn move_cursor_to_first(&mut self) -> bool {
+        if self.results.is_empty() || self.cursor_position == 0 {
+            return false;
+        }
+        self.cursor_position = 0;
+        true
     }
 
     /// Toggle selection in multi-select mode

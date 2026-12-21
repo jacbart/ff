@@ -10,11 +10,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// list climbs away from it: there, moving up the screen means moving forward
 /// through the results. The preview pane scrolls by screen direction either
 /// way, and `Tab` keeps walking the list in rank order, as fzf's does.
+///
+/// `follow_armed` is owned by the render loop (like `preview_state`) and
+/// updated in place: moving the list cursor disarms auto-scroll so a record can
+/// be read, while `End` and `Ctrl+T` re-arm it. Typing deliberately does *not*
+/// disarm -- a follow session orders chronologically, so following the newest
+/// *match* is exactly right.
 pub async fn handle_async_key_event(
     key_event: &KeyEvent,
     fuzzy_finder: &mut FuzzyFinder,
     preview_state: &mut PreviewState,
     invert_arrows: bool,
+    follow_armed: &mut bool,
 ) -> Action {
     // Preview-focused navigation
     if preview_state.focused {
@@ -66,6 +73,15 @@ pub async fn handle_async_key_event(
             } else if c == 'f' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 // The mode lives in the render loop, which owns the terminal.
                 Action::ToggleFullscreen
+            } else if c == 't' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
+                // Deliberate follow toggle ("tail"), usable while already
+                // sitting at the tail -- where `End` would be a no-op.
+                *follow_armed = !*follow_armed;
+                if *follow_armed {
+                    fuzzy_finder.ensure_filtered().await;
+                    fuzzy_finder.move_cursor_to_last();
+                }
+                Action::Continue
             } else if c == 'u' && key_event.modifiers.contains(KeyModifiers::CONTROL) {
                 if preview_state.visible {
                     preview_state.scroll_up(available_height_for_preview(preview_state) / 2);
@@ -93,11 +109,30 @@ pub async fn handle_async_key_event(
         KeyCode::Up => {
             fuzzy_finder.ensure_filtered().await;
             fuzzy_finder.move_cursor(if invert_arrows { 1 } else { -1 });
+            // Walking the list means you want to read something: stop chasing
+            // the tail until asked to resume.
+            *follow_armed = false;
             Action::Continue
         }
         KeyCode::Down => {
             fuzzy_finder.ensure_filtered().await;
             fuzzy_finder.move_cursor(if invert_arrows { -1 } else { 1 });
+            *follow_armed = false;
+            Action::Continue
+        }
+        // `End` and `Home` address the *result list*, not the screen, so unlike
+        // `Up`/`Down` they ignore `invert_arrows`: `End` is always the newest
+        // row even when `--bottom` draws it at the top edge.
+        KeyCode::End => {
+            fuzzy_finder.ensure_filtered().await;
+            fuzzy_finder.move_cursor_to_last();
+            *follow_armed = true;
+            Action::Continue
+        }
+        KeyCode::Home => {
+            fuzzy_finder.ensure_filtered().await;
+            fuzzy_finder.move_cursor_to_first();
+            *follow_armed = false;
             Action::Continue
         }
         KeyCode::Left => {
@@ -118,6 +153,7 @@ pub async fn handle_async_key_event(
                 fuzzy_finder.toggle_selection();
                 // Move to next item without wrapping (stop at bottom)
                 fuzzy_finder.move_cursor_clamped(1);
+                *follow_armed = false;
             }
             Action::Continue
         }
@@ -177,7 +213,8 @@ mod tests {
     async fn ctrl_f_asks_the_render_loop_to_switch_modes() {
         let mut finder = FuzzyFinder::new(false);
         let mut preview = PreviewState::new();
-        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false).await;
+        let action =
+            handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false, &mut false).await;
         assert_eq!(action, Action::ToggleFullscreen);
         // The key is a view concern only: it must not touch the query.
         assert_eq!(finder.get_query(), "");
@@ -187,7 +224,8 @@ mod tests {
     async fn a_bare_f_still_types() {
         let mut finder = FuzzyFinder::new(false);
         let mut preview = PreviewState::new();
-        let action = handle_async_key_event(&plain('f'), &mut finder, &mut preview, false).await;
+        let action =
+            handle_async_key_event(&plain('f'), &mut finder, &mut preview, false, &mut false).await;
         assert_eq!(action, Action::Continue);
         assert_eq!(finder.get_query(), "f");
     }
@@ -198,8 +236,117 @@ mod tests {
         let mut preview = PreviewState::new();
         preview.visible = true;
         preview.focused = true;
-        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false).await;
+        let action =
+            handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false, &mut false).await;
         assert_eq!(action, Action::ToggleFullscreen);
+    }
+
+    #[tokio::test]
+    async fn end_jumps_to_the_newest_row_and_re_arms_follow() {
+        let mut finder = FuzzyFinder::new(false);
+        finder
+            .add_items(vec!["a".into(), "b".into(), "c".into()])
+            .await;
+        let mut preview = PreviewState::new();
+        let mut follow = false;
+
+        let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
+        let action =
+            handle_async_key_event(&end, &mut finder, &mut preview, false, &mut follow).await;
+
+        assert_eq!(action, Action::Continue);
+        assert!(follow, "End must re-attach to the tail");
+        assert_eq!(finder.get_cursor_position(), 2);
+        // A navigation key, not a query key.
+        assert_eq!(finder.get_query(), "");
+    }
+
+    #[tokio::test]
+    async fn home_jumps_to_the_oldest_row_and_pauses_follow() {
+        let mut finder = FuzzyFinder::new(false);
+        finder
+            .add_items(vec!["a".into(), "b".into(), "c".into()])
+            .await;
+        let mut preview = PreviewState::new();
+        let mut follow = true;
+        finder.move_cursor_to_last();
+
+        let home = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
+        handle_async_key_event(&home, &mut finder, &mut preview, false, &mut follow).await;
+
+        assert!(!follow);
+        assert_eq!(finder.get_cursor_position(), 0);
+    }
+
+    #[tokio::test]
+    async fn moving_the_cursor_pauses_follow() {
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let mut finder = FuzzyFinder::new(false);
+        finder
+            .add_items(vec!["a".into(), "b".into(), "c".into()])
+            .await;
+        let mut preview = PreviewState::new();
+        let mut follow = true;
+
+        handle_async_key_event(&up, &mut finder, &mut preview, false, &mut follow).await;
+        assert!(!follow, "walking the list means you want to read something");
+    }
+
+    /// Scrolling the *preview* is reading, not navigating: it must not detach
+    /// the list from the tail.
+    #[tokio::test]
+    async fn scrolling_a_focused_preview_leaves_follow_armed() {
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let mut finder = FuzzyFinder::new(false);
+        finder.add_items(vec!["a".into(), "b".into()]).await;
+        let mut preview = PreviewState::new();
+        preview.visible = true;
+        preview.focused = true;
+        let mut follow = true;
+
+        handle_async_key_event(&up, &mut finder, &mut preview, false, &mut follow).await;
+        assert!(follow);
+    }
+
+    #[tokio::test]
+    async fn ctrl_t_toggles_follow_without_typing() {
+        let mut finder = FuzzyFinder::new(false);
+        finder.add_items(vec!["a".into(), "b".into()]).await;
+        let mut preview = PreviewState::new();
+        let mut follow = false;
+
+        handle_async_key_event(&ctrl('t'), &mut finder, &mut preview, false, &mut follow).await;
+        assert!(follow);
+        assert_eq!(finder.get_cursor_position(), 1, "arming jumps to the tail");
+        assert_eq!(finder.get_query(), "");
+
+        handle_async_key_event(&ctrl('t'), &mut finder, &mut preview, false, &mut follow).await;
+        assert!(!follow, "and toggles back off while sitting at the tail");
+    }
+
+    #[tokio::test]
+    async fn a_bare_t_still_types() {
+        let mut finder = FuzzyFinder::new(false);
+        let mut preview = PreviewState::new();
+        let mut follow = false;
+        handle_async_key_event(&plain('t'), &mut finder, &mut preview, false, &mut follow).await;
+        assert_eq!(finder.get_query(), "t");
+        assert!(!follow);
+    }
+
+    /// Typing narrows which lines you are following, it does not mean you want
+    /// to stop -- a follow session orders chronologically, so the newest match
+    /// is still the last row.
+    #[tokio::test]
+    async fn typing_does_not_pause_follow() {
+        let mut finder = FuzzyFinder::new(false);
+        finder.add_items(vec!["alpha".into(), "beta".into()]).await;
+        let mut preview = PreviewState::new();
+        let mut follow = true;
+
+        handle_async_key_event(&plain('a'), &mut finder, &mut preview, false, &mut follow).await;
+        assert!(follow);
+        assert_eq!(finder.get_query(), "a");
     }
 
     #[tokio::test]
@@ -213,15 +360,15 @@ mod tests {
             .add_items(vec!["a".into(), "b".into(), "c".into()])
             .await;
         let mut preview = PreviewState::new();
-        handle_async_key_event(&down, &mut finder, &mut preview, false).await;
+        handle_async_key_event(&down, &mut finder, &mut preview, false, &mut false).await;
         assert_eq!(finder.get_cursor_position(), 1);
-        handle_async_key_event(&up, &mut finder, &mut preview, false).await;
+        handle_async_key_event(&up, &mut finder, &mut preview, false, &mut false).await;
         assert_eq!(finder.get_cursor_position(), 0);
 
         // Prompt at the bottom: the list climbs, so Up walks forward through it.
-        handle_async_key_event(&up, &mut finder, &mut preview, true).await;
+        handle_async_key_event(&up, &mut finder, &mut preview, true, &mut false).await;
         assert_eq!(finder.get_cursor_position(), 1);
-        handle_async_key_event(&down, &mut finder, &mut preview, true).await;
+        handle_async_key_event(&down, &mut finder, &mut preview, true, &mut false).await;
         assert_eq!(finder.get_cursor_position(), 0);
     }
 
@@ -234,10 +381,10 @@ mod tests {
         preview.lines = std::sync::Arc::new(vec![Vec::new(); 10]);
 
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        handle_async_key_event(&down, &mut finder, &mut preview, true).await;
+        handle_async_key_event(&down, &mut finder, &mut preview, true, &mut false).await;
         assert_eq!(preview.scroll, 1);
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
-        handle_async_key_event(&up, &mut finder, &mut preview, true).await;
+        handle_async_key_event(&up, &mut finder, &mut preview, true, &mut false).await;
         assert_eq!(preview.scroll, 0);
     }
 }

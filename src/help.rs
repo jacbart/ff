@@ -24,6 +24,9 @@ pub fn print_usage() {
         "  -l, --logs                     Log mode: tint rows by severity and format the\n                                 selected record in the preview (= -p logs\n                                 --preview-auto)"
     );
     eprintln!(
+        "      --follow, --no-follow      Stay on the newest item as input streams in (on by\n                                 default with --logs). Arrows pause it; End or\n                                 Ctrl+T re-attaches to the tail"
+    );
+    eprintln!(
         "      --preview-auto             Start with the preview pane visible (Ctrl+P toggles)"
     );
     eprintln!("      --prompt <text>            Prompt left of the query (default: \"> \")");
@@ -56,6 +59,9 @@ pub fn print_usage() {
     eprintln!("  ls | ff -p 'bat {{rs,toml}}' -p 'glow {{md}}' -p 'cat'");
     eprintln!("  ls | ff -p 'bat' --preview-auto");
     eprintln!("  journalctl -fu nginx | ff --logs   Follow a unit's log, formatted in the preview");
+    eprintln!(
+        "  docker logs -f web 2>&1 | ff --logs   Tail a container (2>&1 captures its stderr)"
+    );
     eprintln!("  history | ff -q 'git co'       Open with the query already typed");
     eprintln!("  history | ff -q 'git co' -b    Prefilled, fzf-style bottom prompt");
     eprintln!("  fc -rln 1 | ff --highlight zsh Shell history, syntax-highlighted");

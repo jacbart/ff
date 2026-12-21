@@ -256,6 +256,35 @@ fn logs_mode_still_filters_without_a_tty() {
 }
 
 #[test]
+fn follow_is_accepted_and_ignored_in_filter_mode() {
+    // `--follow` only configures the TUI, so it has nothing to say in filter
+    // mode and must not change what is printed.
+    for args in [
+        vec!["--follow", "--filter", "warn", "INFO ok", "WARN disk"],
+        vec![
+            "--logs",
+            "--no-follow",
+            "--filter",
+            "warn",
+            "INFO ok",
+            "WARN disk",
+        ],
+    ] {
+        let output = ff(&args);
+        assert!(output.status.success(), "{args:?}: {:?}", output.status);
+        assert_eq!(stdout(&output), "WARN disk\n", "{args:?}");
+    }
+}
+
+#[test]
+fn follow_rejects_a_value() {
+    let output = ff(&["--follow=yes", "apple"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not take a value"), "stderr: {stderr}");
+}
+
+#[test]
 fn logs_mode_rejects_a_competing_default_preview() {
     let output = ff(&["--logs", "-p", "cat", "apple"]);
 

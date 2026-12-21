@@ -59,6 +59,10 @@ fn build_tui_config(options: &RunOptions) -> TuiConfig {
         initial_query: options.query.clone().unwrap_or_default(),
         bottom: options.bottom,
         highlight: options.highlight,
+        // On by default in log mode: a log reader that starts pinned to the
+        // oldest line is wrong whether or not the stream is still growing.
+        // `--no-follow` opts out; `--follow` opts in outside log mode.
+        follow: options.follow.unwrap_or(options.logs),
         preview_cache: Default::default(),
     }
 }

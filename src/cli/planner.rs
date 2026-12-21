@@ -54,6 +54,12 @@ pub struct RunOptions {
     pub bottom: bool,
     /// Log mode: the built-in log preview, plus rows tinted by severity
     pub logs: bool,
+    /// Keep the cursor on the newest item as items stream in; `None` defers to
+    /// `--logs`, which turns it on.
+    ///
+    /// Tri-state rather than `bool` so that `Default` can stay "unset" and the
+    /// `--logs` default can be resolved in one place, `build_tui_config`.
+    pub follow: Option<bool>,
 }
 
 /// Actions that can be performed by the CLI application.
@@ -125,7 +131,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
             match name {
                 "version" | "help" | "multi-select" | "line-number" | "help-text"
-                | "preview-auto" | "fullscreen" | "logs" | "bottom" => {
+                | "preview-auto" | "fullscreen" | "logs" | "bottom" | "follow" | "no-follow" => {
                     // Boolean flags take no value. --help and --version are acted
                     // on by plan_cli_action before parsing even starts.
                     if let Some(value) = inline {
@@ -139,6 +145,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         "fullscreen" => parsed.options.fullscreen = true,
                         "logs" => parsed.options.logs = true,
                         "bottom" => parsed.options.bottom = true,
+                        "follow" => parsed.options.follow = Some(true),
+                        "no-follow" => parsed.options.follow = Some(false),
                         _ => {}
                     }
                 }
@@ -467,6 +475,37 @@ mod tests {
         // It takes no value.
         let err = parse_args(&to_args(&["ff", "--logs=json"])).unwrap_err();
         assert!(err.contains("does not take a value"), "got: {err}");
+    }
+
+    #[test]
+    fn follow_flag_is_tri_state() {
+        // Unset defers to `--logs`; `build_tui_config` is what resolves it.
+        assert_eq!(parse(&["ff", "file.txt"]).options.follow, None);
+        assert_eq!(parse(&["ff", "--logs", "file.txt"]).options.follow, None);
+
+        assert_eq!(
+            parse(&["ff", "--follow", "file.txt"]).options.follow,
+            Some(true)
+        );
+        assert_eq!(
+            parse(&["ff", "--logs", "--no-follow", "file.txt"])
+                .options
+                .follow,
+            Some(false)
+        );
+        // Last one wins, like every other boolean here.
+        assert_eq!(
+            parse(&["ff", "--follow", "--no-follow", "file.txt"])
+                .options
+                .follow,
+            Some(false)
+        );
+
+        // Neither spelling takes a value.
+        for bad in ["--follow=yes", "--no-follow=1"] {
+            let err = parse_args(&to_args(&["ff", bad])).unwrap_err();
+            assert!(err.contains("does not take a value"), "{bad}: {err}");
+        }
     }
 
     #[test]

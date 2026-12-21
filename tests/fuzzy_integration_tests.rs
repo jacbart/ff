@@ -655,3 +655,120 @@ async fn incremental_ingest_with_empty_query_appends() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Chronological ordering (what `--follow` runs on)
+// ---------------------------------------------------------------------------
+
+/// The property follow mode depends on: the last row is the newest item, even
+/// under a live query. With rank ordering a newly arrived match merges in by
+/// score and can land anywhere, so "follow the newest line" has nothing to pin
+/// to.
+#[tokio::test]
+async fn chronological_ingest_keeps_results_in_arrival_order() {
+    let mut finder = FuzzyFinder::new_lean_chronological(false);
+
+    // A query that is live while items stream in, deliberately seeded first.
+    finder.set_query("log".to_string()).await;
+
+    // Interleave strong and weak matches so rank ordering would reshuffle them.
+    for batch in [
+        vec!["log one".to_string(), "unrelated".to_string()],
+        vec!["a distant l-o-g".to_string(), "log two".to_string()],
+        vec!["log three".to_string()],
+    ] {
+        finder.add_items(batch).await;
+    }
+    finder.ensure_filtered().await;
+
+    let len = finder.filtered_len();
+    finder.prepare_view(0..len);
+
+    let rows: Vec<&str> = (0..len).filter_map(|i| finder.filtered_item(i)).collect();
+    assert_eq!(
+        rows,
+        vec!["log one", "a distant l-o-g", "log two", "log three"],
+        "chronological results must stay in arrival order"
+    );
+
+    // Original indices ascend, which is what makes the last row the newest.
+    let indices: Vec<Option<usize>> = (0..len).map(|i| finder.get_original_index(i)).collect();
+    let mut sorted = indices.clone();
+    sorted.sort();
+    assert_eq!(indices, sorted);
+}
+
+#[tokio::test]
+async fn move_cursor_to_last_lands_on_the_newest_match() {
+    let mut finder = FuzzyFinder::new_lean_chronological(false);
+    finder.set_query("log".to_string()).await;
+    finder
+        .add_items(vec![
+            "log one".to_string(),
+            "noise".to_string(),
+            "log two".to_string(),
+        ])
+        .await;
+    finder.ensure_filtered().await;
+
+    assert!(finder.move_cursor_to_last());
+    let last = finder.filtered_len() - 1;
+    finder.prepare_view(0..finder.filtered_len());
+    assert_eq!(finder.get_cursor_position(), last);
+    assert_eq!(finder.filtered_item(last), Some("log two"));
+
+    // Idempotent: already at the tail is not a move, so the loop does not
+    // request a redraw every tick.
+    assert!(!finder.move_cursor_to_last());
+
+    assert!(finder.move_cursor_to_first());
+    assert_eq!(finder.get_cursor_position(), 0);
+    assert!(!finder.move_cursor_to_first());
+}
+
+/// A cursor parked mid-list must keep pointing at the same record when a batch
+/// lands. Under rank ordering a better match merging in above it would shift
+/// that record down a row while `cursor_position` stayed put.
+#[tokio::test]
+async fn a_paused_cursor_does_not_drift_when_items_arrive() {
+    let mut finder = FuzzyFinder::new_lean_chronological(false);
+    finder.set_query("log".to_string()).await;
+    finder
+        .add_items(vec!["log b".to_string(), "log c".to_string()])
+        .await;
+    finder.ensure_filtered().await;
+
+    finder.prepare_view(0..finder.filtered_len());
+    let before = finder.filtered_item(0).map(str::to_string);
+    assert_eq!(before.as_deref(), Some("log b"));
+
+    // "log" scores better as an exact prefix than "log b" does, so rank
+    // ordering would put it first and push "log b" down.
+    finder.add_items(vec!["log".to_string()]).await;
+    finder.ensure_filtered().await;
+    finder.prepare_view(0..finder.filtered_len());
+
+    assert_eq!(
+        finder.filtered_item(0).map(str::to_string),
+        before,
+        "row 0 must still be the record it was"
+    );
+}
+
+/// Chronological ordering is opt-in: the default finder still ranks by score.
+#[tokio::test]
+async fn the_default_finder_still_ranks_by_score() {
+    let mut finder = FuzzyFinder::new_lean(false);
+    finder
+        .add_items(vec!["a distant l-o-g".to_string(), "log".to_string()])
+        .await;
+    finder.set_query("log".to_string()).await;
+    finder.ensure_filtered().await;
+    finder.prepare_view(0..finder.filtered_len());
+
+    assert_eq!(
+        finder.filtered_item(0),
+        Some("log"),
+        "the better match must rank first without --follow"
+    );
+}
