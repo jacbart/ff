@@ -48,6 +48,8 @@ pub struct RunOptions {
     pub prompt: Option<String>,
     /// Query the TUI starts with; `None` starts unfiltered
     pub query: Option<String>,
+    /// Draw the prompt at the bottom with the list above it, fzf-style
+    pub bottom: bool,
     /// Log mode: the built-in log preview, plus rows tinted by severity
     pub logs: bool,
 }
@@ -121,7 +123,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 
             match name {
                 "version" | "help" | "multi-select" | "line-number" | "help-text"
-                | "preview-auto" | "fullscreen" | "logs" => {
+                | "preview-auto" | "fullscreen" | "logs" | "bottom" => {
                     // Boolean flags take no value. --help and --version are acted
                     // on by plan_cli_action before parsing even starts.
                     if let Some(value) = inline {
@@ -134,6 +136,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                         "preview-auto" => parsed.options.preview_auto = true,
                         "fullscreen" => parsed.options.fullscreen = true,
                         "logs" => parsed.options.logs = true,
+                        "bottom" => parsed.options.bottom = true,
                         _ => {}
                     }
                 }
@@ -201,6 +204,7 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     'm' => parsed.options.multi_select = true,
                     'n' => parsed.options.line_number = true,
                     'l' => parsed.options.logs = true,
+                    'b' => parsed.options.bottom = true,
                     'p' => {
                         // Everything after -p in the same token is its value.
                         let attached: String = flags[pos + 1..].iter().collect();
@@ -589,6 +593,33 @@ mod tests {
     fn query_defaults_to_none() {
         let parsed = parse(&["ff", "apple"]);
         assert_eq!(parsed.options.query, None);
+    }
+
+    #[test]
+    fn bottom_flag_parses_long_short_and_clustered() {
+        assert!(parse(&["ff", "--bottom", "apple"]).options.bottom);
+        assert!(parse(&["ff", "-b", "apple"]).options.bottom);
+        assert!(parse(&["ff", "-mb", "apple"]).options.bottom);
+        assert!(!parse(&["ff", "apple"]).options.bottom);
+    }
+
+    #[test]
+    fn bottom_flag_takes_no_value() {
+        let args = to_args(&["ff", "--bottom=yes", "file.txt"]);
+        assert!(matches!(plan_cli_action(&args), CliAction::Error(_)));
+    }
+
+    #[test]
+    fn bottom_is_dropped_in_filter_mode() {
+        // A layout for a TUI that --filter never starts.
+        assert_eq!(
+            plan_cli_action(&to_args(&["ff", "-b", "--filter", "app", "apple"])),
+            CliAction::Filter {
+                input: InputSpec::Items(to_args(&["apple"])),
+                query: "app".to_string(),
+                line_number: false,
+            }
+        );
     }
 
     #[test]

@@ -11,6 +11,9 @@
 # its query, so `git comm` then C-r opens already filtered. Esc is two-stage
 # from there: the first clears the query and shows all of history, the second
 # exits and leaves the line exactly as you typed it.
+#
+# `--bottom` puts the query on the last row with history climbing above it, so
+# Up walks back through time exactly the way a bare Up at the prompt does.
 
 __ff_history_widget() {
   local selected
@@ -25,7 +28,7 @@ __ff_history_widget() {
   selected=$(fc -lnr 1 \
     | command sed -E 's/^[[:space:]]+//' \
     | command awk '!seen[$0]++' \
-    | ff --query "$READLINE_LINE" --height-percentage 40 --prompt 'history> ')
+    | ff --query "$READLINE_LINE" --bottom --height-percentage 40 --prompt 'history> ')
   # A cancel (ff exits 130) leaves `selected` empty, which is the same "leave
   # the line alone" the exit code would have signalled -- so no special case.
   if [[ -n $selected ]]; then

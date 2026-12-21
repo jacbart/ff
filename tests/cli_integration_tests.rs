@@ -240,6 +240,25 @@ fn query_is_ignored_in_filter_mode() {
 }
 
 #[test]
+fn bottom_is_accepted_and_ignored_in_filter_mode() {
+    // A TUI-only layout flag: it must parse rather than error, and it must not
+    // change what filter mode prints.
+    let output = ff(&["-b", "--filter", "app", "apple", "banana"]);
+
+    assert!(output.status.success(), "exit status: {:?}", output.status);
+    assert_eq!(stdout(&output), "apple\n");
+}
+
+#[test]
+fn bottom_rejects_a_value() {
+    let output = ff(&["--bottom=yes", "--filter", "app", "apple"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not take a value"), "stderr: {stderr}");
+}
+
+#[test]
 fn filter_mode_exits_cleanly_when_stdout_closes_early() {
     // `ff --filter … | head` closes the pipe early. Writing to it must not
     // panic with "failed printing to stdout".

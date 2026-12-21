@@ -3,11 +3,18 @@ use crate::tui::controls::Action;
 use crate::tui::preview::PreviewState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Handle key events in async mode
+/// Handle key events in async mode.
+///
+/// `invert_arrows` flips what `Up` and `Down` mean for the *list*, for the
+/// `--bottom` layout where the best match is drawn next to the prompt and the
+/// list climbs away from it: there, moving up the screen means moving forward
+/// through the results. The preview pane scrolls by screen direction either
+/// way, and `Tab` keeps walking the list in rank order, as fzf's does.
 pub async fn handle_async_key_event(
     key_event: &KeyEvent,
     fuzzy_finder: &mut FuzzyFinder,
     preview_state: &mut PreviewState,
+    invert_arrows: bool,
 ) -> Action {
     // Preview-focused navigation
     if preview_state.focused {
@@ -85,12 +92,12 @@ pub async fn handle_async_key_event(
         }
         KeyCode::Up => {
             fuzzy_finder.ensure_filtered().await;
-            fuzzy_finder.move_cursor(-1);
+            fuzzy_finder.move_cursor(if invert_arrows { 1 } else { -1 });
             Action::Continue
         }
         KeyCode::Down => {
             fuzzy_finder.ensure_filtered().await;
-            fuzzy_finder.move_cursor(1);
+            fuzzy_finder.move_cursor(if invert_arrows { -1 } else { 1 });
             Action::Continue
         }
         KeyCode::Left => {
@@ -170,7 +177,7 @@ mod tests {
     async fn ctrl_f_asks_the_render_loop_to_switch_modes() {
         let mut finder = FuzzyFinder::new(false);
         let mut preview = PreviewState::new();
-        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview).await;
+        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false).await;
         assert_eq!(action, Action::ToggleFullscreen);
         // The key is a view concern only: it must not touch the query.
         assert_eq!(finder.get_query(), "");
@@ -180,7 +187,7 @@ mod tests {
     async fn a_bare_f_still_types() {
         let mut finder = FuzzyFinder::new(false);
         let mut preview = PreviewState::new();
-        let action = handle_async_key_event(&plain('f'), &mut finder, &mut preview).await;
+        let action = handle_async_key_event(&plain('f'), &mut finder, &mut preview, false).await;
         assert_eq!(action, Action::Continue);
         assert_eq!(finder.get_query(), "f");
     }
@@ -191,7 +198,46 @@ mod tests {
         let mut preview = PreviewState::new();
         preview.visible = true;
         preview.focused = true;
-        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview).await;
+        let action = handle_async_key_event(&ctrl('f'), &mut finder, &mut preview, false).await;
         assert_eq!(action, Action::ToggleFullscreen);
+    }
+
+    #[tokio::test]
+    async fn arrows_follow_the_visual_direction_in_the_bottom_layout() {
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+
+        // Prompt on top: Up moves toward the best match, which is row 1.
+        let mut finder = FuzzyFinder::new(false);
+        finder
+            .add_items(vec!["a".into(), "b".into(), "c".into()])
+            .await;
+        let mut preview = PreviewState::new();
+        handle_async_key_event(&down, &mut finder, &mut preview, false).await;
+        assert_eq!(finder.get_cursor_position(), 1);
+        handle_async_key_event(&up, &mut finder, &mut preview, false).await;
+        assert_eq!(finder.get_cursor_position(), 0);
+
+        // Prompt at the bottom: the list climbs, so Up walks forward through it.
+        handle_async_key_event(&up, &mut finder, &mut preview, true).await;
+        assert_eq!(finder.get_cursor_position(), 1);
+        handle_async_key_event(&down, &mut finder, &mut preview, true).await;
+        assert_eq!(finder.get_cursor_position(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_focused_preview_scrolls_by_screen_direction_either_way() {
+        let mut finder = FuzzyFinder::new(false);
+        let mut preview = PreviewState::new();
+        preview.visible = true;
+        preview.focused = true;
+        preview.lines = std::sync::Arc::new(vec![Vec::new(); 10]);
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        handle_async_key_event(&down, &mut finder, &mut preview, true).await;
+        assert_eq!(preview.scroll, 1);
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        handle_async_key_event(&up, &mut finder, &mut preview, true).await;
+        assert_eq!(preview.scroll, 0);
     }
 }

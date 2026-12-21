@@ -138,6 +138,14 @@ Each tick:
 6. Advance the spinner every 80 ms while items are still streaming or anything
    is showing a spinner.
 
+Row styling is deliberately background-free: the cursor is a `▌` in column 0 of
+a one-column gutter and matched characters are recoloured (`MATCH_COLOR`), so
+nothing has to assume what colour the terminal already is. `draw_ansi_item_text`
+also scrolls a row sideways through `hscroll_offset` when its first match falls
+past the right edge — without it a `--logs` stream showed identical truncated
+timestamp prefixes and no visible highlight at all. The scroll is a no-op for
+rows with no match, which is every row under an empty query.
+
 When the feed disconnects, a `Loading` status becomes `Ready(ready_message)`; an
 explicit `Ready`/`Custom`/`Hidden` status set by the producer is left alone.
 
@@ -249,6 +257,18 @@ MatchTier: Exact > Prefix > Substring > Fuzzy
   which writes its `ESC[6n` to `io::stdout()` — the caller's capture pipe for
   every `sel=$(list | ff)`. Only when the terminal does not answer does the box
   fall back to reserving rows at the bottom of the screen.
+- `anchor_inline` opens the rows the box needs by scrolling **from the last
+  row**, not from wherever the prompt happened to be. A newline above the last
+  row only moves the cursor, so emitting them in place scrolled fewer rows than
+  the anchor assumed and the box was painted over lines that were still on
+  screen and had never reached the scrollback — they were simply gone. The
+  anchor is `term_height - height` whenever anything scrolled at all.
+- Row geometry comes from `Layout`, not from the draw loop: `prompt_row`,
+  `item_row(i)`, `help_row` and `preview_top`/`preview_rows`. `--bottom`
+  (`TuiConfig::bottom`) flips the prompt to the last row and has items climb
+  away from it, which is why `handle_async_key_event` takes `invert_arrows` —
+  the arrows follow the screen, not the index. Everything else stays in index
+  space: the finder, `scroll_offset` and `prepare_view` are unchanged by it.
 - Switching back from fullscreen wipes the inline rows the alternate screen
   restored, then re-anchors with a fresh `size()` (`anchor_inline`) in case the
   terminal was resized meanwhile. Teardown is two independent questions: leave

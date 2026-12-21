@@ -30,6 +30,9 @@ pub fn print_usage() {
     eprintln!(
         "  -q, --query <text>             Start with this query already typed (Esc clears it)"
     );
+    eprintln!(
+        "  -b, --bottom                   Prompt on the last row, list above it (Up walks away\n                                 from the prompt)"
+    );
     eprintln!("      --help-text                Show the keyboard help inside the TUI");
     eprintln!("  -h, --help                     Show this help message");
     eprintln!("  -V, --version                  Show version information");
@@ -51,6 +54,7 @@ pub fn print_usage() {
     eprintln!("  ls | ff -p 'bat' --preview-auto");
     eprintln!("  journalctl -fu nginx | ff --logs   Follow a unit's log, formatted in the preview");
     eprintln!("  history | ff -q 'git co'       Open with the query already typed");
+    eprintln!("  history | ff -q 'git co' -b    Prefilled, fzf-style bottom prompt");
 }
 
 #[cfg(test)]

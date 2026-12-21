@@ -52,6 +52,7 @@ ff [OPTIONS] [INPUT]
 | `-l`, `--logs` | Log mode: tint rows by severity, format the selected record in the preview |
 | `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
 | `-q`, `--query <text>` | Start with this query already typed; Esc clears it (TUI only) |
+| `-b`, `--bottom` | Prompt on the last row with the list above it, fzf-style (TUI only) |
 | `--help-text` | Show the keyboard help inside the TUI |
 | `-h`, `--help` | Show help message |
 | `-V`, `--version` | Show version information |
@@ -189,6 +190,12 @@ ff accepts input from multiple sources:
 | Ctrl+F | Toggle fullscreen |
 | Esc | Return focus to the list, if the preview has it; otherwise clear the query, then exit |
 | Ctrl+C, Ctrl+Q | Exit without selection |
+
+With `--bottom` the query moves to the last row and the list is drawn above it,
+with the best match adjacent to the prompt -- fzf's default layout. `Up` and
+`Down` follow the *visual* direction there, so `Up` walks away from the prompt
+and back through the results, the way it does at a bare shell prompt. `Tab`
+still steps through the list in rank order.
 
 `Ctrl+U` and `Ctrl+D` scroll by half of *at most 20 lines* rather than half the
 pane: the key handler does not see the configured height, so the step is capped

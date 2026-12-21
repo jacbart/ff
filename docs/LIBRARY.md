@@ -107,6 +107,8 @@ let config = TuiConfig {
     prompt: None,
     // Starts unfiltered; a non-empty string pre-fills the query.
     initial_query: String::new(),
+    // Prompt on top; `true` moves it to the last row, list above.
+    bottom: false,
     // Previews rendered by earlier resumable runs; default to start cold.
     preview_cache: ff::PreviewCache::default(),
 };

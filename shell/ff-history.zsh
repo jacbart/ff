@@ -10,13 +10,16 @@
 # query, so `git comm` then ^R opens already filtered. Esc is two-stage from
 # there: the first clears the query and shows all of history, the second exits
 # and leaves the line exactly as you typed it.
+#
+# `--bottom` puts the query on the last row with history climbing above it, so
+# Up walks back through time exactly the way a bare Up at the prompt does.
 
 function ff-history-widget() {
   local selected
   # fc -rln lists newest first; awk drops repeats, keeping the newest copy.
   # An empty $BUFFER passes --query '', which is the same as not passing it.
   selected=$(fc -rln 1 | awk '!seen[$0]++' \
-    | ff --query "$BUFFER" --height-percentage 40 --prompt 'history> ')
+    | ff --query "$BUFFER" --bottom --height-percentage 40 --prompt 'history> ')
   [[ -n $selected ]] && BUFFER=$selected && CURSOR=${#BUFFER}
   # The box is drawn over the prompt row, so reset-prompt has to run on every
   # path out or the prompt stays erased. That rules out returning early on ff's

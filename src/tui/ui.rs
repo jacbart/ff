@@ -12,9 +12,7 @@ use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{self, Event},
     execute,
-    style::{
-        Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
-    },
+    style::Color,
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size},
 };
 use std::{
@@ -30,6 +28,17 @@ const TRAILING_GAP: u16 = 2;
 /// Name columns that must survive before a trailing column is worth drawing at
 /// all. Below this the column is dropped so the names stay readable.
 const MIN_NAME_COLS: u16 = 12;
+
+/// Marks the row under the cursor, in column 0 of every row.
+///
+/// A bar in the gutter rather than a background across the row: a background
+/// has to assume what colour the terminal already is, and a dark bar under dark
+/// text on a light theme is unreadable. This reads the same either way.
+const CURSOR_BAR: char = '▌';
+const CURSOR_BAR_COLOR: Color = Color::Cyan;
+
+/// Colour for the characters the query matched, on every row.
+const MATCH_COLOR: Color = Color::Cyan;
 
 /// Built-in spinner frames (Braille dots pattern)
 const SPINNER_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -146,6 +155,14 @@ pub struct TuiConfig {
     /// back. Shell widgets use this to carry the command line into the finder
     /// (see `shell/ff-history.zsh`).
     pub initial_query: String,
+    /// Draw the prompt on the *last* row with the list above it, fzf's default
+    /// layout, instead of the prompt on top.
+    ///
+    /// The cursor still starts on the best match, which is then the row
+    /// adjacent to the prompt, and `Up`/`Down` follow the visual direction --
+    /// so `Up` walks away from the prompt, the way it does at a bare shell
+    /// prompt. That is what the `C-r` history widget wants.
+    pub bottom: bool,
     /// Previews rendered by earlier runs of this config.
     ///
     /// The resumable entry points seed the pane from it and write it back on
@@ -170,6 +187,7 @@ impl Default for TuiConfig {
             preview_auto: false,
             prompt: None,
             initial_query: String::new(),
+            bottom: false,
             preview_cache: crate::tui::preview::PreviewCache::default(),
         }
     }
@@ -576,18 +594,25 @@ async fn run_event_loop(
         let item_count = receiver_exhausted.then(|| fuzzy_finder.get_total_items());
         let tui_height = config.calculate_height_for(term_height, item_count);
 
-        let Layout {
-            preview_active,
-            left_width,
-            right_width,
-            separator_col,
-            available_height,
-        } = compute_layout(
+        let layout = compute_layout(
             term_width,
             tui_height,
             preview_state.visible && !config.preview_rules.is_empty(),
             config.show_help_text,
+            config.bottom,
         );
+        let Layout {
+            preview_active,
+            right_width,
+            left_width,
+            separator_col,
+            available_height,
+            prompt_row,
+            help_row,
+            preview_top,
+            preview_rows,
+            ..
+        } = layout;
 
         // Update scroll offset to keep cursor in view
         let cursor_pos = fuzzy_finder.get_cursor_position();
@@ -627,19 +652,34 @@ async fn run_event_loop(
             // Draw search prompt with global status indicator (row 0 in buffer)
             let mut col: u16 = 0;
             let prompt = config.prompt.as_deref().unwrap_or("> ");
-            col += screen_buffer.put_str(col, 0, prompt, Some(Color::Cyan), None, false, false);
-            col +=
-                screen_buffer.put_str(col, 0, fuzzy_finder.get_query(), None, None, false, false);
+            col += screen_buffer.put_str(
+                col,
+                prompt_row,
+                prompt,
+                Some(Color::Cyan),
+                None,
+                false,
+                false,
+            );
+            col += screen_buffer.put_str(
+                col,
+                prompt_row,
+                fuzzy_finder.get_query(),
+                None,
+                None,
+                false,
+                false,
+            );
 
             // Draw global status indicator
             if config.show_loading_indicator {
-                col += screen_buffer.put_str(col, 0, " ", None, None, false, false);
+                col += screen_buffer.put_str(col, prompt_row, " ", None, None, false, false);
                 match &global_status {
                     GlobalStatus::Loading(msg) => {
                         let frame = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
                         col += screen_buffer.put_str(
                             col,
-                            0,
+                            prompt_row,
                             &frame.to_string(),
                             Some(Color::Yellow),
                             None,
@@ -647,10 +687,11 @@ async fn run_event_loop(
                             false,
                         );
                         if let Some(m) = msg.as_deref() {
-                            col += screen_buffer.put_str(col, 0, " ", None, None, false, false);
+                            col += screen_buffer
+                                .put_str(col, prompt_row, " ", None, None, false, false);
                             screen_buffer.put_str(
                                 col,
-                                0,
+                                prompt_row,
                                 m,
                                 Some(Color::DarkGrey),
                                 None,
@@ -658,10 +699,11 @@ async fn run_event_loop(
                                 false,
                             );
                         } else if let Some(m) = config.loading_message.as_deref() {
-                            col += screen_buffer.put_str(col, 0, " ", None, None, false, false);
+                            col += screen_buffer
+                                .put_str(col, prompt_row, " ", None, None, false, false);
                             screen_buffer.put_str(
                                 col,
-                                0,
+                                prompt_row,
                                 m,
                                 Some(Color::DarkGrey),
                                 None,
@@ -674,7 +716,7 @@ async fn run_event_loop(
                         if let Some(m) = msg.as_deref() {
                             screen_buffer.put_str(
                                 col,
-                                0,
+                                prompt_row,
                                 m,
                                 Some(Color::Green),
                                 None,
@@ -684,7 +726,7 @@ async fn run_event_loop(
                         }
                     }
                     GlobalStatus::Custom(text) => {
-                        screen_buffer.put_str(col, 0, text, None, None, false, false);
+                        screen_buffer.put_str(col, prompt_row, text, None, None, false, false);
                     }
                     GlobalStatus::Hidden => {}
                 }
@@ -702,7 +744,7 @@ async fn run_event_loop(
                     let Some(item) = fuzzy_finder.filtered_item(absolute_index) else {
                         break;
                     };
-                    let row = (i + 1) as u16; // Row in buffer (0 is prompt)
+                    let row = layout.item_row(u16::try_from(i).unwrap_or(u16::MAX));
 
                     let is_cursor = absolute_index == fuzzy_finder.get_cursor_position();
                     let original_index = fuzzy_finder.get_original_index(absolute_index);
@@ -743,7 +785,9 @@ async fn run_event_loop(
             if preview_active {
                 // Vertical separator (heavy when preview is focused)
                 let sep_char = if preview_state.focused { '┃' } else { '│' };
-                for row in 0..tui_height.saturating_sub(1) {
+                // The separator spans exactly the rows the pane occupies, so it
+                // stops short of the prompt and the help line at either end.
+                for row in preview_top..preview_top + preview_rows {
                     screen_buffer.put_char(
                         separator_col,
                         row,
@@ -754,28 +798,24 @@ async fn run_event_loop(
                         false,
                     );
                 }
-                // Preview content
-                let preview_height = if config.show_help_text {
-                    tui_height.saturating_sub(1)
-                } else {
-                    tui_height
-                };
+                // Preview content. `preview_top`/`preview_rows` keep the pane
+                // clear of whichever end the prompt is drawn on.
                 render_preview_to_buffer(
                     &mut screen_buffer,
                     &preview_state.lines,
                     preview_state.scroll,
                     separator_col + 1,
-                    0,
+                    preview_top,
                     right_width,
-                    preview_height,
+                    preview_rows,
                     preview_state.loading,
                     preview_state.error.as_deref(),
                 );
             }
 
-            // Draw instructions (always at the bottom of the TUI area)
+            // Draw instructions, on the row opposite the prompt
             if config.show_help_text {
-                let instructions_row = tui_height.saturating_sub(1);
+                let instructions_row = help_row;
                 let instructions = if preview_active {
                     if multi_select {
                         "Tab/Space: Toggle | Enter: Confirm | Ctrl+P: Preview | →/←: Focus | Ctrl+F: Full | Esc: Exit"
@@ -876,6 +916,7 @@ async fn run_event_loop(
                             &key_event,
                             &mut fuzzy_finder,
                             &mut preview_state,
+                            config.bottom,
                         )
                         .await
                         {
@@ -1022,12 +1063,37 @@ async fn run_event_loop(
 
 /// How one frame splits the terminal: list pane, preview pane, and the rows
 /// left for items once the chrome has taken its share.
+#[derive(Clone, Copy)]
 struct Layout {
     preview_active: bool,
     left_width: u16,
     right_width: u16,
     separator_col: u16,
     available_height: u16,
+    /// Row the query line is drawn on.
+    prompt_row: u16,
+    /// Row the best-ranked visible item is drawn on. Later items walk *away*
+    /// from the prompt from there.
+    first_item_row: u16,
+    /// Row the help line is drawn on, opposite the prompt.
+    help_row: u16,
+    /// Topmost row the preview pane may use, and how many it may have. In
+    /// `--bottom` the prompt owns the last row, so the pane is one shorter.
+    preview_top: u16,
+    preview_rows: u16,
+    /// Whether items run upward from `first_item_row`.
+    bottom: bool,
+}
+
+impl Layout {
+    /// Buffer row for the `i`-th visible item, counting from the best match.
+    fn item_row(&self, i: u16) -> u16 {
+        if self.bottom {
+            self.first_item_row.saturating_sub(i)
+        } else {
+            self.first_item_row.saturating_add(i)
+        }
+    }
 }
 
 /// Pure layout math for one frame, extracted so it can be tested without a
@@ -1038,6 +1104,7 @@ fn compute_layout(
     tui_height: u16,
     preview_requested: bool,
     show_help_text: bool,
+    bottom: bool,
 ) -> Layout {
     let preview_active = preview_requested && term_width >= 40;
     let left_width = if preview_active {
@@ -1062,12 +1129,31 @@ fn compute_layout(
     } else {
         0 // Only room for prompt
     };
+    let last_row = tui_height.saturating_sub(1);
+    let help_rows = u16::from(show_help_text);
+    // In `--bottom` the query sits on the last row and the items climb away
+    // from it; the help line, being the opposite end, moves to the top.
+    let (prompt_row, first_item_row, help_row) = if bottom {
+        (last_row, last_row.saturating_sub(1), 0)
+    } else {
+        (0, 1, last_row)
+    };
     Layout {
         preview_active,
         left_width,
         right_width,
         separator_col: left_width,
         available_height,
+        prompt_row,
+        first_item_row,
+        help_row,
+        preview_top: if bottom { help_rows } else { 0 },
+        preview_rows: if bottom {
+            tui_height.saturating_sub(1).saturating_sub(help_rows)
+        } else {
+            tui_height.saturating_sub(help_rows)
+        },
+        bottom,
     }
 }
 
@@ -1232,230 +1318,143 @@ pub async fn run_tui_with_indicators(
     .await
 }
 
-/// Draw an item with optional per-item indicator
-/// NOTE: This function is kept for testing purposes. Production code uses draw_item_with_indicator_to_buffer.
-#[allow(dead_code)]
-fn draw_item_with_indicator<W: Write>(
-    stdout: &mut W,
-    item: &str,
-    is_cursor: bool,
-    is_selected: bool,
-    match_positions: Option<&crate::fuzzy::finder::MatchPositions>,
-    indicator: Option<&ItemIndicator>,
-    spinner_frame: usize,
-) -> io::Result<()> {
-    // Set cursor highlighting
-    if is_cursor {
-        execute!(
-            stdout,
-            SetBackgroundColor(Color::DarkGrey),
-            SetForegroundColor(Color::Yellow),
-            SetAttribute(Attribute::Bold)
-        )?;
-    }
+/// Chars of context kept to the left of the first match when a row has to
+/// scroll sideways to reach it. fzf's `--hscroll-off` default.
+const HSCROLL_OFF: usize = 10;
 
-    // Draw indicator prefix
-    match indicator {
-        Some(ItemIndicator::Spinner) => {
-            let frame = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
-            if !is_cursor {
-                execute!(stdout, SetForegroundColor(Color::Yellow))?;
-            }
-            execute!(stdout, Print(frame), Print(" "))?;
-            if !is_cursor {
-                execute!(stdout, ResetColor)?;
-            }
+/// First clean-text char index a row draws from, so a match past the right
+/// edge comes into view.
+///
+/// `0` whenever nothing matched or the whole row already fits, which is why a
+/// short row -- or any row under an empty query -- renders exactly as it did
+/// before there was any horizontal scrolling. Biased to the *start* of the
+/// match rather than centring it: the useful context is what led up to the
+/// match. The clamp stops a match near the end of a long line from scrolling
+/// past it and leaving a blank tail.
+fn hscroll_offset(first_match: Option<usize>, clean_len: usize, width: u16) -> usize {
+    let width = width as usize;
+    match first_match {
+        Some(first) if clean_len > width => {
+            first.saturating_sub(HSCROLL_OFF).min(clean_len - width)
         }
-        Some(ItemIndicator::Text(text)) => {
-            execute!(stdout, Print(text), Print(" "))?;
-        }
-        Some(ItemIndicator::ColoredText(text, color)) => {
-            let saved_color = if is_cursor {
-                Color::Yellow
-            } else {
-                Color::Reset
-            };
-            execute!(stdout, SetForegroundColor(*color), Print(text), Print(" "))?;
-            if is_cursor {
-                execute!(stdout, SetForegroundColor(saved_color))?;
-            } else {
-                execute!(stdout, ResetColor)?;
-            }
-        }
-        Some(ItemIndicator::Success) => {
-            if !is_cursor {
-                execute!(stdout, SetForegroundColor(Color::Green))?;
-            }
-            execute!(stdout, Print("✓ "))?;
-            if !is_cursor {
-                execute!(stdout, ResetColor)?;
-            }
-        }
-        Some(ItemIndicator::Error) => {
-            if !is_cursor {
-                execute!(stdout, SetForegroundColor(Color::Red))?;
-            }
-            execute!(stdout, Print("✗ "))?;
-            if !is_cursor {
-                execute!(stdout, ResetColor)?;
-            }
-        }
-        Some(ItemIndicator::Warning) => {
-            if !is_cursor {
-                execute!(stdout, SetForegroundColor(Color::Yellow))?;
-            }
-            execute!(stdout, Print("⚠ "))?;
-            if !is_cursor {
-                execute!(stdout, ResetColor)?;
-            }
-        }
-        // This drawer has no right edge to align against, so only the glyph
-        // carries over; the trailing column is a buffer-renderer feature.
-        Some(ItemIndicator::Decorated {
-            glyph, glyph_color, ..
-        }) => {
-            if !is_cursor {
-                execute!(stdout, SetForegroundColor(*glyph_color))?;
-            }
-            execute!(stdout, Print(format!("{glyph} ")))?;
-            if !is_cursor {
-                execute!(stdout, ResetColor)?;
-            }
-        }
-        Some(ItemIndicator::None) | None => {
-            // Selection indicator takes precedence when no other indicator
-            if is_selected {
-                execute!(stdout, SetForegroundColor(Color::Green), Print("✓ "))?;
-                if is_cursor {
-                    execute!(stdout, SetForegroundColor(Color::Yellow))?;
-                } else {
-                    execute!(stdout, ResetColor)?;
-                }
-            } else {
-                execute!(stdout, Print("  "))?;
-            }
-        }
+        _ => 0,
     }
-
-    // Draw item text with match highlighting
-    if let Some(matches) = match_positions {
-        for (i, ch) in item.chars().enumerate() {
-            if matches.positions.contains(&i) {
-                if is_cursor {
-                    execute!(
-                        stdout,
-                        SetForegroundColor(Color::White),
-                        SetAttribute(Attribute::Bold),
-                        SetAttribute(Attribute::Underlined)
-                    )?;
-                } else {
-                    execute!(
-                        stdout,
-                        SetAttribute(Attribute::Bold),
-                        SetAttribute(Attribute::Underlined)
-                    )?;
-                }
-                execute!(stdout, Print(ch))?;
-                if is_cursor {
-                    execute!(
-                        stdout,
-                        SetForegroundColor(Color::Yellow),
-                        SetAttribute(Attribute::NoUnderline)
-                    )?;
-                } else {
-                    execute!(
-                        stdout,
-                        SetAttribute(Attribute::NoUnderline),
-                        SetAttribute(Attribute::NormalIntensity)
-                    )?;
-                }
-            } else {
-                execute!(stdout, Print(ch))?;
-            }
-        }
-    } else {
-        execute!(stdout, Print(item))?;
-    }
-
-    execute!(stdout, ResetColor)?;
-    Ok(())
 }
 
-/// Draw highlighted item with fuzzy match highlighting using Gruvbox soft colors
-/// NOTE: This function is kept for testing purposes. Production code uses draw_item_to_buffer.
-#[allow(dead_code)]
-fn draw_highlighted_item_with_matches<W: Write>(
-    stdout: &mut W,
-    item: &str,
-    is_cursor: bool,
-    is_selected: bool,
-    match_positions: Option<&crate::fuzzy::finder::MatchPositions>,
-) -> io::Result<()> {
-    // Set cursor highlighting with Gruvbox soft colors
-    if is_cursor {
-        // Gruvbox soft highlight: dark grey background, yellow foreground, bold
-        execute!(
-            stdout,
-            SetBackgroundColor(Color::DarkGrey),
-            SetForegroundColor(Color::Yellow),
-            SetAttribute(Attribute::Bold)
-        )?;
-    }
+/// Draws one row's characters left to right, skipping the first `offset` of
+/// them and recolouring the ones the query matched.
+///
+/// Both ANSI-carrying and plain items feed through this, so the hscroll
+/// bookkeeping -- which has to count *clean* characters, because that is what
+/// match positions are indexed by -- lives in one place.
+struct RowWriter<'a> {
+    buffer: &'a mut ScreenBuffer,
+    row: u16,
+    col: u16,
+    max_col: u16,
+    /// Clean-text index of the first character to draw.
+    offset: usize,
+    /// How far through the clean text we are, including skipped characters.
+    clean_idx: usize,
+    /// Ascending, so one advancing cursor replaces a scan per character.
+    positions: &'a [usize],
+    pos_i: usize,
+    /// Set once a character had to be dropped at the right edge.
+    truncated: bool,
+}
 
-    // Set selection highlighting (only show checkmarks for selected items)
-    if is_selected {
-        execute!(stdout, SetForegroundColor(Color::Green), Print("✓ "))?;
-    } else {
-        execute!(stdout, Print("  "))?;
-    }
-
-    // Draw item with match highlighting
-    if let Some(matches) = match_positions {
-        for (i, ch) in item.chars().enumerate() {
-            if matches.positions.contains(&i) {
-                // Highlight matched characters with Gruvbox soft colors
-                if is_cursor {
-                    // For selected rows, use bright white that contrasts with dark grey background
-                    execute!(
-                        stdout,
-                        SetForegroundColor(Color::White),
-                        SetAttribute(Attribute::Bold),
-                        SetAttribute(Attribute::Underlined)
-                    )?;
-                } else {
-                    // For non-selected rows, use bold and underline
-                    execute!(
-                        stdout,
-                        SetAttribute(Attribute::Bold),
-                        SetAttribute(Attribute::Underlined)
-                    )?;
-                }
-                execute!(stdout, Print(ch))?;
-                // Reset attributes after each character to prevent bleeding
-                if is_cursor {
-                    execute!(
-                        stdout,
-                        SetForegroundColor(Color::Yellow),
-                        SetAttribute(Attribute::NoUnderline)
-                    )?;
-                } else {
-                    execute!(
-                        stdout,
-                        SetAttribute(Attribute::NoUnderline),
-                        SetAttribute(Attribute::NormalIntensity)
-                    )?;
-                }
-            } else {
-                execute!(stdout, Print(ch))?;
-            }
+impl<'a> RowWriter<'a> {
+    fn new(
+        buffer: &'a mut ScreenBuffer,
+        row: u16,
+        start_col: u16,
+        max_col: u16,
+        offset: usize,
+        positions: &'a [usize],
+    ) -> Self {
+        Self {
+            buffer,
+            row,
+            col: start_col,
+            max_col,
+            offset,
+            clean_idx: 0,
+            positions,
+            pos_i: 0,
+            truncated: false,
         }
-    } else {
-        execute!(stdout, Print(item))?;
     }
 
-    // Reset all attributes
-    execute!(stdout, ResetColor)?;
-    Ok(())
+    fn is_match(&mut self) -> bool {
+        while self.pos_i < self.positions.len() && self.positions[self.pos_i] < self.clean_idx {
+            self.pos_i += 1;
+        }
+        self.positions.get(self.pos_i) == Some(&self.clean_idx)
+    }
+
+    /// Draw one character. Returns `false` once the row is full, so the caller
+    /// stops walking a log line it cannot show any more of.
+    fn push(
+        &mut self,
+        ch: char,
+        fg: Option<Color>,
+        bg: Option<Color>,
+        bold: bool,
+        underline: bool,
+    ) -> bool {
+        if self.clean_idx < self.offset {
+            self.clean_idx += 1;
+            return true;
+        }
+        if self.col >= self.max_col {
+            self.truncated = true;
+            return false;
+        }
+        // A matched character is recoloured rather than underlined: an
+        // underline is invisible on a row that is already bold and already
+        // red, which is exactly what an ERROR row in `--logs` is.
+        let (fg, bold, underline) = if self.is_match() {
+            (Some(MATCH_COLOR), true, underline)
+        } else {
+            (fg, bold, underline)
+        };
+        self.buffer
+            .put_char(self.col, self.row, ch, fg, bg, bold, underline);
+        self.col += 1;
+        self.clean_idx += 1;
+        true
+    }
+
+    /// Mark both cuts with a dimmed ellipsis and return the column reached.
+    ///
+    /// The markers overwrite a drawn column: the alternative is reserving space
+    /// for them up front, which would narrow every row to pay for a marker most
+    /// rows never need.
+    fn finish(self, start_col: u16) -> u16 {
+        if self.offset > 0 {
+            self.buffer.put_char(
+                start_col,
+                self.row,
+                '…',
+                Some(Color::DarkGrey),
+                None,
+                false,
+                false,
+            );
+        }
+        if self.truncated && self.col > start_col {
+            self.buffer.put_char(
+                self.col - 1,
+                self.row,
+                '…',
+                Some(Color::DarkGrey),
+                None,
+                false,
+                false,
+            );
+        }
+        self.col
+    }
 }
 
 /// Draw item text with ANSI color support and match highlighting.
@@ -1468,78 +1467,57 @@ fn draw_ansi_item_text(
     item: &str,
     start_col: u16,
     max_col: u16,
-    is_cursor: bool,
     base_fg: Option<Color>,
-    base_bg: Option<Color>,
     base_bold: bool,
     match_positions: Option<&crate::fuzzy::finder::MatchPositions>,
 ) -> u16 {
-    let mut col = start_col;
-    let mut clean_idx: usize = 0;
-    // The match positions are ascending, so one advancing cursor replaces a
-    // scan of the whole vector per character.
     let positions: &[usize] = match_positions
         .map(|m| m.positions.as_slice())
         .unwrap_or(&[]);
-    let mut pos_i: usize = 0;
-    let is_match = |clean_idx: usize, pos_i: &mut usize| {
-        while *pos_i < positions.len() && positions[*pos_i] < clean_idx {
-            *pos_i += 1;
-        }
-        positions.get(*pos_i) == Some(&clean_idx)
-    };
+    let width = max_col.saturating_sub(start_col);
 
     // Most items carry no ANSI at all; skip the parse and its allocations.
     if !item.contains('\x1b') {
+        // The char count is only paid for when there is a match to chase, and
+        // only for the rows actually on screen.
+        let offset = match positions.first() {
+            Some(first) => hscroll_offset(Some(*first), item.chars().count(), width),
+            None => 0,
+        };
+        let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions);
         for ch in item.chars() {
-            if col >= max_col {
+            if !writer.push(ch, base_fg, None, base_bold, false) {
                 break;
             }
-            let (fg, bold, underline) = if is_match(clean_idx, &mut pos_i) {
-                if is_cursor {
-                    (Some(Color::White), true, true)
-                } else {
-                    (base_fg, true, true)
-                }
-            } else {
-                (base_fg, base_bold, false)
-            };
-            buffer.put_char(col, row, ch, fg, base_bg, bold, underline);
-            col += 1;
-            clean_idx += 1;
         }
-        return col;
+        return writer.finish(start_col);
     }
 
     let parsed = parse_ansi_output(item);
     let segments = parsed.first().map(|l| l.as_slice()).unwrap_or(&[]);
+    let offset = match positions.first() {
+        Some(first) => {
+            let clean_len = segments.iter().map(|s| s.0.chars().count()).sum();
+            hscroll_offset(Some(*first), clean_len, width)
+        }
+        None => 0,
+    };
 
-    for (text, seg_fg, seg_bg, seg_bold, seg_underline) in segments {
+    let mut writer = RowWriter::new(buffer, row, start_col, max_col, offset, positions);
+    'segments: for (text, seg_fg, seg_bg, seg_bold, seg_underline) in segments {
         for ch in text.chars() {
-            if col >= max_col {
-                break;
+            if !writer.push(
+                ch,
+                seg_fg.or(base_fg),
+                *seg_bg,
+                base_bold || *seg_bold,
+                *seg_underline,
+            ) {
+                break 'segments;
             }
-            let (fg, bold, underline) = if is_match(clean_idx, &mut pos_i) {
-                if is_cursor {
-                    (Some(Color::White), true, true)
-                } else {
-                    (base_fg, true, true)
-                }
-            } else {
-                (seg_fg.or(base_fg), base_bold || *seg_bold, *seg_underline)
-            };
-            let bg = if is_cursor {
-                base_bg
-            } else {
-                seg_bg.or(base_bg)
-            };
-            buffer.put_char(col, row, ch, fg, bg, bold, underline);
-            col += 1;
-            clean_idx += 1;
         }
     }
-
-    col
+    writer.finish(start_col)
 }
 
 /// Draw an item with indicator to the screen buffer, limited to left pane width
@@ -1555,18 +1533,27 @@ fn draw_item_with_indicator_to_buffer_left(
     spinner_frame: usize,
     max_col: u16,
 ) {
-    let mut col: u16 = 0;
+    // Column 0 is the cursor gutter on every row, so everything to its right
+    // lines up whether the cursor is here or not. A bar rather than a filled
+    // row: it assumes nothing about the terminal's background colour, so it
+    // reads the same on a light theme as on a dark one.
+    buffer.put_char(
+        0,
+        row,
+        if is_cursor { CURSOR_BAR } else { ' ' },
+        Some(CURSOR_BAR_COLOR),
+        None,
+        false,
+        false,
+    );
+    let mut col: u16 = 1;
 
-    // Determine base styling for this row
-    let (mut base_fg, base_bg, mut base_bold) = if is_cursor {
-        (Some(Color::Yellow), Some(Color::DarkGrey), true)
-    } else {
-        (None, None, false)
-    };
+    // The cursor row is bold; its colours are left alone.
+    let mut base_fg = None;
+    let mut base_bold = is_cursor;
 
     // `Decorated` is the only variant that styles the item text and claims room
-    // at the right edge, so resolve both before anything is drawn. The cursor row
-    // keeps its own colors, so the highlight bar reads the same on every row.
+    // at the right edge, so resolve both before anything is drawn.
     let mut trailing = "";
     if let Some(ItemIndicator::Decorated {
         text_color,
@@ -1576,10 +1563,10 @@ fn draw_item_with_indicator_to_buffer_left(
     }) = indicator
     {
         trailing = metadata;
-        if !is_cursor {
-            base_fg = *text_color;
-            base_bold = *bold;
-        }
+        // Applied on the cursor row too, which is what keeps an ERROR row in
+        // `--logs` red under the cursor instead of recolouring it.
+        base_fg = *text_color;
+        base_bold = *bold || is_cursor;
     }
 
     // Reserve the right edge for the trailing column, but only while a usable
@@ -1603,7 +1590,7 @@ fn draw_item_with_indicator_to_buffer_left(
                 row,
                 &format!("{} ", frame),
                 Some(Color::Yellow),
-                base_bg,
+                None,
                 false,
                 false,
             );
@@ -1611,71 +1598,56 @@ fn draw_item_with_indicator_to_buffer_left(
         Some(ItemIndicator::Decorated {
             glyph, glyph_color, ..
         }) => {
-            col += buffer.put_str(col, row, glyph, Some(*glyph_color), base_bg, false, false);
-            col += buffer.put_str(col, row, " ", base_fg, base_bg, base_bold, false);
+            col += buffer.put_str(col, row, glyph, Some(*glyph_color), None, false, false);
+            col += buffer.put_str(col, row, " ", base_fg, None, base_bold, false);
         }
         Some(ItemIndicator::Text(text)) => {
-            col += buffer.put_str(col, row, text, base_fg, base_bg, base_bold, false);
-            col += buffer.put_str(col, row, " ", base_fg, base_bg, base_bold, false);
+            col += buffer.put_str(col, row, text, base_fg, None, base_bold, false);
+            col += buffer.put_str(col, row, " ", base_fg, None, base_bold, false);
         }
         Some(ItemIndicator::ColoredText(text, color)) => {
-            col += buffer.put_str(col, row, text, Some(*color), base_bg, false, false);
-            col += buffer.put_str(col, row, " ", base_fg, base_bg, base_bold, false);
+            col += buffer.put_str(col, row, text, Some(*color), None, false, false);
+            col += buffer.put_str(col, row, " ", base_fg, None, base_bold, false);
         }
         Some(ItemIndicator::Success) => {
-            col += buffer.put_str(col, row, "✓ ", Some(Color::Green), base_bg, false, false);
+            col += buffer.put_str(col, row, "✓ ", Some(Color::Green), None, false, false);
         }
         Some(ItemIndicator::Error) => {
-            col += buffer.put_str(col, row, "✗ ", Some(Color::Red), base_bg, false, false);
+            col += buffer.put_str(col, row, "✗ ", Some(Color::Red), None, false, false);
         }
         Some(ItemIndicator::Warning) => {
-            col += buffer.put_str(col, row, "⚠ ", Some(Color::Yellow), base_bg, false, false);
+            col += buffer.put_str(col, row, "⚠ ", Some(Color::Yellow), None, false, false);
         }
         Some(ItemIndicator::None) | None => {
             if is_selected {
-                col += buffer.put_str(col, row, "✓ ", Some(Color::Green), base_bg, false, false);
+                col += buffer.put_str(col, row, "✓ ", Some(Color::Green), None, false, false);
             } else {
-                col += buffer.put_str(col, row, "  ", base_fg, base_bg, base_bold, false);
+                col += buffer.put_str(col, row, "  ", base_fg, None, base_bold, false);
             }
         }
     }
 
     // Draw item text with ANSI and match highlighting
-    col = draw_ansi_item_text(
+    draw_ansi_item_text(
         buffer,
         row,
         item,
         col,
         name_max_col,
-        is_cursor,
         base_fg,
-        base_bg,
         base_bold,
         match_positions,
     );
 
-    // Fill the rest of the row with background color if cursor is on this row
-    if is_cursor {
-        while col < max_col {
-            buffer.put_char(col, row, ' ', base_fg, base_bg, false, false);
-            col += 1;
-        }
-    }
-
-    // The trailing column lands on top of that fill, right-aligned and dimmed --
-    // Grey rather than DarkGrey on the cursor row, whose background is DarkGrey.
+    // The trailing column is right-aligned and dimmed. Nothing was painted
+    // across the row, so there is no fill for it to land on top of.
     if reserved > 0 {
-        let dim = if is_cursor {
-            Color::Grey
-        } else {
-            Color::DarkGrey
-        };
         buffer.put_str(
             max_col - trailing_cols,
             row,
             trailing,
-            Some(dim),
-            base_bg,
+            Some(Color::DarkGrey),
+            None,
             false,
             false,
         );
@@ -1737,7 +1709,7 @@ mod tests {
 
     #[test]
     fn compute_layout_splits_for_the_preview_pane() {
-        let l = compute_layout(100, 20, true, true);
+        let l = compute_layout(100, 20, true, true, false);
         assert!(l.preview_active);
         assert_eq!(l.left_width, 49);
         assert_eq!(l.separator_col, 49);
@@ -1747,7 +1719,7 @@ mod tests {
 
     #[test]
     fn compute_layout_needs_forty_columns_for_the_preview() {
-        let l = compute_layout(39, 20, true, true);
+        let l = compute_layout(39, 20, true, true, false);
         assert!(!l.preview_active);
         assert_eq!(l.left_width, 39);
         assert_eq!(l.right_width, 0);
@@ -1755,10 +1727,61 @@ mod tests {
 
     #[test]
     fn compute_layout_reserves_chrome_rows() {
-        assert_eq!(compute_layout(80, 20, false, false).available_height, 19);
-        assert_eq!(compute_layout(80, 20, false, true).available_height, 18);
-        assert_eq!(compute_layout(80, 2, false, true).available_height, 1);
-        assert_eq!(compute_layout(80, 1, false, true).available_height, 0);
+        assert_eq!(
+            compute_layout(80, 20, false, false, false).available_height,
+            19
+        );
+        assert_eq!(
+            compute_layout(80, 20, false, true, false).available_height,
+            18
+        );
+        assert_eq!(
+            compute_layout(80, 2, false, true, false).available_height,
+            1
+        );
+        assert_eq!(
+            compute_layout(80, 1, false, true, false).available_height,
+            0
+        );
+    }
+
+    #[test]
+    fn compute_layout_puts_the_prompt_on_top_by_default() {
+        let l = compute_layout(80, 20, false, true, false);
+        assert_eq!(l.prompt_row, 0);
+        assert_eq!(l.help_row, 19);
+        // Items run downward from just under the prompt.
+        assert_eq!(l.item_row(0), 1);
+        assert_eq!(l.item_row(17), 18);
+        assert_eq!(l.preview_top, 0);
+        assert_eq!(l.preview_rows, 19);
+    }
+
+    #[test]
+    fn compute_layout_climbs_away_from_a_bottom_prompt() {
+        let l = compute_layout(80, 20, false, true, true);
+        assert_eq!(l.prompt_row, 19);
+        assert_eq!(l.help_row, 0);
+        // The best match is adjacent to the prompt and later ones climb.
+        assert_eq!(l.item_row(0), 18);
+        assert_eq!(l.item_row(17), 1);
+        // The pane clears both the help line and the prompt row.
+        assert_eq!(l.preview_top, 1);
+        assert_eq!(l.preview_rows, 18);
+        // Same number of item rows either way.
+        assert_eq!(l.available_height, 18);
+    }
+
+    #[test]
+    fn compute_layout_survives_a_two_row_box() {
+        let top = compute_layout(80, 2, false, false, false);
+        assert_eq!((top.prompt_row, top.item_row(0)), (0, 1));
+        let bottom = compute_layout(80, 2, false, false, true);
+        assert_eq!((bottom.prompt_row, bottom.item_row(0)), (1, 0));
+        // One row: a prompt and nothing else, from either end.
+        let one = compute_layout(80, 1, false, false, true);
+        assert_eq!(one.prompt_row, 0);
+        assert_eq!(one.available_height, 0);
     }
 
     /// `anchor_inline` writes to any `Write`, so the scroll it emits can be
@@ -1811,41 +1834,6 @@ mod tests {
         assert_eq!(at, (0, 12));
         assert_eq!(out.matches('\n').count(), 12);
         assert!(out.find("\x1b[24;1H").unwrap() < out.find('\n').unwrap());
-    }
-
-    #[test]
-    fn test_draw_highlighted_item_cursor_highlighting() {
-        let mut output = Vec::new();
-        draw_highlighted_item_with_matches(&mut output, "test", true, false, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        // Check for Gruvbox soft highlight colors (using 256-color codes)
-        assert!(output_str.contains("\x1b[48;5;8m")); // Dark grey background
-        assert!(output_str.contains("\x1b[38;5;11m")); // Yellow foreground
-        assert!(output_str.contains("\x1b[1m")); // Bold
-    }
-
-    #[test]
-    fn test_draw_highlighted_item_no_cursor() {
-        let mut output = Vec::new();
-        draw_highlighted_item_with_matches(&mut output, "test", false, false, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("  test"));
-    }
-
-    #[test]
-    fn test_draw_highlighted_item_with_matches() {
-        let mut output = Vec::new();
-        draw_highlighted_item_with_matches(&mut output, "test", false, false, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("test"));
-    }
-
-    #[test]
-    fn test_draw_highlighted_item_selected() {
-        let mut output = Vec::new();
-        draw_highlighted_item_with_matches(&mut output, "test", false, true, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("✓"));
     }
 
     #[test]
@@ -1985,37 +1973,6 @@ mod tests {
         assert!(display_height > 0);
     }
 
-    #[test]
-    fn test_cursor_highlighting_logic() {
-        // Test that cursor highlighting works correctly
-        let mut output = Vec::new();
-
-        // Test cursor position
-        draw_highlighted_item_with_matches(&mut output, "test", true, false, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("\x1b[48;5;8m")); // Dark grey background
-        assert!(output_str.contains("\x1b[38;5;11m")); // Yellow foreground
-        assert!(output_str.contains("\x1b[1m")); // Bold
-
-        // Test non-cursor position
-        let mut output2 = Vec::new();
-        draw_highlighted_item_with_matches(&mut output2, "test", false, false, None).unwrap();
-        let output_str2 = String::from_utf8(output2).unwrap();
-        assert!(!output_str2.contains("\x1b[48;5;8m")); // No dark grey background
-        assert!(!output_str2.contains("\x1b[38;5;11m")); // No yellow foreground
-        assert!(output_str2.contains("  test"));
-    }
-
-    #[test]
-    fn test_highlighting_colors_applied() {
-        let mut output = Vec::new();
-        draw_highlighted_item_with_matches(&mut output, "test", true, false, None).unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-
-        // Check that color codes are present
-        assert!(output_str.contains("\x1b["));
-    }
-
     #[tokio::test]
     async fn test_create_items_channel() {
         let (sender, mut receiver) = create_items_channel();
@@ -2043,8 +2000,13 @@ mod tests {
         let mut finder = FuzzyFinder::with_items_async(items, false).await;
 
         let key_event = crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let action =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
 
         assert_eq!(action, crate::tui::controls::Action::Exit);
     }
@@ -2061,8 +2023,13 @@ mod tests {
         assert!(finder.get_query().is_empty());
 
         let key_event = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let action =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
 
         assert_eq!(action, crate::tui::controls::Action::Exit);
     }
@@ -2081,8 +2048,13 @@ mod tests {
 
         // First Escape should clear the query, not exit
         let key_event = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let action =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
 
         assert_eq!(action, crate::tui::controls::Action::Continue);
         assert!(finder.get_query().is_empty());
@@ -2103,14 +2075,24 @@ mod tests {
         let key_event = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
 
         // First Escape: clears query
-        let action1 =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action1 = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
         assert_eq!(action1, crate::tui::controls::Action::Continue);
         assert!(finder.get_query().is_empty());
 
         // Second Escape: exits
-        let action2 =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action2 = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
         assert_eq!(action2, crate::tui::controls::Action::Exit);
     }
 
@@ -2131,8 +2113,13 @@ mod tests {
 
         // Escape to clear query
         let key_event = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        let action =
-            events::handle_async_key_event(&key_event, &mut finder, &mut PreviewState::new()).await;
+        let action = events::handle_async_key_event(
+            &key_event,
+            &mut finder,
+            &mut PreviewState::new(),
+            false,
+        )
+        .await;
 
         assert_eq!(action, crate::tui::controls::Action::Continue);
         assert!(finder.get_query().is_empty());
@@ -2211,75 +2198,6 @@ mod tests {
         assert!(matches!(commands[2], TuiCommand::UpdateIndicator(_, _)));
     }
 
-    #[test]
-    fn test_draw_item_with_spinner_indicator() {
-        let mut output = Vec::new();
-        draw_item_with_indicator(
-            &mut output,
-            "test",
-            false,
-            false,
-            None,
-            Some(&ItemIndicator::Spinner),
-            0,
-        )
-        .unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        // Should contain the first spinner frame
-        assert!(output_str.contains(SPINNER_FRAMES[0]));
-    }
-
-    #[test]
-    fn test_draw_item_with_success_indicator() {
-        let mut output = Vec::new();
-        draw_item_with_indicator(
-            &mut output,
-            "test",
-            false,
-            false,
-            None,
-            Some(&ItemIndicator::Success),
-            0,
-        )
-        .unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("✓"));
-    }
-
-    #[test]
-    fn test_draw_item_with_error_indicator() {
-        let mut output = Vec::new();
-        draw_item_with_indicator(
-            &mut output,
-            "test",
-            false,
-            false,
-            None,
-            Some(&ItemIndicator::Error),
-            0,
-        )
-        .unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("✗"));
-    }
-
-    #[test]
-    fn test_draw_item_with_warning_indicator() {
-        let mut output = Vec::new();
-        draw_item_with_indicator(
-            &mut output,
-            "test",
-            false,
-            false,
-            None,
-            Some(&ItemIndicator::Warning),
-            0,
-        )
-        .unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("⚠"));
-    }
-
     /// Read a row back as plain text, for the decoration tests below.
     fn row_text(buffer: &ScreenBuffer, row: u16) -> String {
         (0..buffer.width())
@@ -2312,15 +2230,16 @@ mod tests {
             40,
         );
 
-        // Glyph, space, name -- then the column flush against the right edge.
+        // Cursor gutter, glyph, space, name -- then the column flush against
+        // the right edge.
         assert_eq!(
             row_text(&buffer, 0),
-            "I notes.md                          1.2K"
+            format!(" I notes.md{}1.2K", " ".repeat(25))
         );
 
         // The name takes its color and weight from the indicator; the trailing
         // column is dimmed regardless.
-        let name = buffer.cell(2, 0).unwrap();
+        let name = buffer.cell(3, 0).unwrap();
         assert_eq!(name.fg, Some(Color::Blue));
         assert!(name.bold);
         assert_eq!(buffer.cell(1, 0).unwrap().fg, Some(Color::Blue));
@@ -2344,11 +2263,12 @@ mod tests {
             24,
         );
 
-        let row = row_text(&buffer, 0);
+        let row: String = row_text(&buffer, 0).chars().take(24).collect();
         // 24 columns of pane, 20 of which the column would have claimed -- so it
-        // is dropped and the name gets the whole width.
-        assert_eq!(&row[..24], "I a-rather-long-filename");
-        assert!(!row.contains("1.2K"));
+        // is dropped and the name gets the whole width, ellipsised where it ran
+        // out of room.
+        assert_eq!(row, " I a-rather-long-filena…");
+        assert!(!row_text(&buffer, 0).contains("1.2K"));
     }
 
     #[test]
@@ -2371,16 +2291,16 @@ mod tests {
             40,
         );
 
-        // "no" is underlined, the "t" after it is not.
-        assert!(buffer.cell(2, 0).unwrap().underline);
-        assert!(buffer.cell(3, 0).unwrap().underline);
-        assert!(!buffer.cell(4, 0).unwrap().underline);
+        // "no" is recolored, the "t" after it keeps the decoration's color.
+        assert_eq!(buffer.cell(3, 0).unwrap().fg, Some(MATCH_COLOR));
+        assert_eq!(buffer.cell(4, 0).unwrap().fg, Some(MATCH_COLOR));
+        assert_eq!(buffer.cell(5, 0).unwrap().fg, Some(Color::Blue));
         // ...and the glyph itself is never treated as part of the name.
-        assert!(!buffer.cell(0, 0).unwrap().underline);
+        assert_eq!(buffer.cell(1, 0).unwrap().fg, Some(Color::Blue));
     }
 
     #[test]
-    fn decorated_column_survives_the_cursor_highlight_bar() {
+    fn the_cursor_row_is_a_gutter_bar_rather_than_a_filled_background() {
         let mut buffer = ScreenBuffer::new(40, 1);
         draw_item_with_indicator_to_buffer_left(
             &mut buffer,
@@ -2394,39 +2314,97 @@ mod tests {
             40,
         );
 
-        // The bar spans the whole row, including under the column...
+        assert_eq!(buffer.cell(0, 0).unwrap().ch, CURSOR_BAR);
+        assert_eq!(buffer.cell(0, 0).unwrap().fg, Some(CURSOR_BAR_COLOR));
+        // Nothing paints a background, so the row reads the same whatever
+        // colour the terminal already is.
         for col in 0..40 {
-            assert_eq!(
-                buffer.cell(col, 0).unwrap().bg,
-                Some(Color::DarkGrey),
-                "column {col}"
-            );
+            assert_eq!(buffer.cell(col, 0).unwrap().bg, None, "column {col}");
         }
-        // ...and the column lightens so it stays legible against it.
-        assert_eq!(
-            row_text(&buffer, 0).trim_end(),
-            "I notes.md                          1.2K"
-        );
-        assert_eq!(buffer.cell(36, 0).unwrap().fg, Some(Color::Grey));
+        // The decoration survives the cursor: a red ERROR row in --logs stays
+        // red instead of being recoloured.
+        let name = buffer.cell(3, 0).unwrap();
+        assert_eq!(name.fg, Some(Color::Blue));
+        assert!(name.bold);
+        assert_eq!(buffer.cell(36, 0).unwrap().fg, Some(Color::DarkGrey));
     }
 
     #[test]
-    fn test_draw_item_with_text_indicator() {
-        let mut output = Vec::new();
-        draw_item_with_indicator(
-            &mut output,
-            "test",
-            false,
-            false,
-            None,
-            Some(&ItemIndicator::Text("[*]".to_string())),
-            0,
-        )
-        .unwrap();
-        let output_str = String::from_utf8(output).unwrap();
-        assert!(output_str.contains("[*]"));
+    fn a_plain_cursor_row_goes_bold_without_changing_colour() {
+        let mut buffer = ScreenBuffer::new(20, 2);
+        for (row, is_cursor) in [(0u16, true), (1, false)] {
+            draw_item_with_indicator_to_buffer_left(
+                &mut buffer,
+                row,
+                "alpha",
+                is_cursor,
+                false,
+                None,
+                None,
+                0,
+                20,
+            );
+        }
+        assert_eq!(buffer.cell(0, 0).unwrap().ch, CURSOR_BAR);
+        assert_eq!(buffer.cell(0, 1).unwrap().ch, ' ');
+        assert!(buffer.cell(3, 0).unwrap().bold);
+        assert_eq!(buffer.cell(3, 0).unwrap().fg, None);
+        assert!(!buffer.cell(3, 1).unwrap().bold);
     }
 
+    #[test]
+    fn hscroll_offset_leaves_rows_that_already_fit_alone() {
+        // No query, so no positions: every row renders from the start.
+        assert_eq!(hscroll_offset(None, 500, 40), 0);
+        // The whole item fits, match or not.
+        assert_eq!(hscroll_offset(Some(30), 40, 40), 0);
+        // Long row, but the match is near the front.
+        assert_eq!(hscroll_offset(Some(5), 400, 40), 0);
+    }
+
+    #[test]
+    fn hscroll_offset_brings_an_off_screen_match_into_view() {
+        // A log line with its match at column 150 in a 40-column pane: scroll
+        // to 10 columns of lead-in.
+        assert_eq!(hscroll_offset(Some(150), 400, 40), 140);
+        // ...and clamp so a match near the end does not leave a blank tail.
+        assert_eq!(hscroll_offset(Some(395), 400, 40), 360);
+    }
+
+    #[test]
+    fn a_match_past_the_right_edge_scrolls_into_view_with_markers() {
+        // The `--logs` case: the matched text sits far past the pane width, so
+        // without this the row showed an identical timestamp prefix and no
+        // highlight at all.
+        let item = format!("{}orders{}", "x".repeat(150), "y".repeat(40));
+        let matches = crate::fuzzy::finder::MatchPositions {
+            positions: (150..156).collect(),
+            score: 0,
+        };
+        let mut buffer = ScreenBuffer::new(40, 1);
+        draw_item_with_indicator_to_buffer_left(
+            &mut buffer,
+            0,
+            &item,
+            false,
+            false,
+            Some(&matches),
+            None,
+            0,
+            40,
+        );
+
+        let row = row_text(&buffer, 0);
+        assert!(row.contains("orders"), "{row:?}");
+        // Both cuts are marked: scrolled-past on the left, out-of-room on the
+        // right.
+        assert!(row.starts_with("   …"), "{row:?}");
+        assert!(row.ends_with('…'), "{row:?}");
+        // And the match itself is coloured, which is the whole point.
+        let at = row.find("orders").unwrap();
+        let col = u16::try_from(row[..at].chars().count()).unwrap();
+        assert_eq!(buffer.cell(col, 0).unwrap().fg, Some(MATCH_COLOR));
+    }
     #[tokio::test]
     async fn test_plain_feed_maps_items_to_add_item() {
         let (tx, rx) = mpsc::channel(4);

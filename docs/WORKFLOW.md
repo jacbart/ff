@@ -12,7 +12,7 @@ in [`README.md`](../README.md) (`ff`) and [`ff-nav.md`](ff-nav.md) (`ff-nav`).
 | Key | What it does |
 |---|---|
 | `C-f` | Fuzzy-navigate from the current directory. Enter descends, `.` cds your shell there, a file opens in your editor or the system opener. |
-| `C-r` | Fuzzy-search shell history, starting from whatever you had already typed. The picked command lands on the command line, ready to edit or run. |
+| `C-r` | Fuzzy-search shell history, starting from whatever you had already typed. The query sits at the bottom with history above it, so `Up` walks back through time; the picked command lands on the command line, ready to edit or run. |
 | `C-n` | Notes. An empty command line browses `$NOTES_DIR`; anything you have typed becomes the title of a new dated `.md` file, opened in your editor. |
 
 All three run **inline in the pane you are already in** — the box is drawn over a few
