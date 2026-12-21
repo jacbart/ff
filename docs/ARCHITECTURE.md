@@ -117,6 +117,35 @@ tick and appends them to the finder's buffer, which never blocks. The producer
 dropping the sender marks the stream as exhausted, which switches the status line
 from spinner to ready.
 
+Piped stdin is the one streaming source: `stream_piped_stdin` runs a plain OS
+thread doing `read_until(b'\n')` + `blocking_send`, so `find / | ff` shows paths
+immediately and a full channel parks the thread rather than the runtime. It
+reads **bytes, not `lines()`** — `lines()` yields `Err(InvalidData)` on the first
+non-UTF-8 byte, and the old `break` on that error discarded the remainder of the
+stream with no error and no indication, flipping the status to Ready as if it had
+read everything. `ErrorKind::Interrupted` is retried for the same reason: a
+signal arriving mid-read on a live `docker logs -f` is not EOF.
+
+Every reader is lossy (`from_utf8_lossy`), including the `--filter` path, which
+used to abort the whole run with "stream did not contain valid UTF-8". One bad
+byte costs one replacement character.
+
+Each line then goes through `input::sanitize_line`, the producer-side sanitiser:
+tabs become single spaces, other C0 characters and `DEL` are dropped, and `ESC`
+is kept because ANSI colour is supported input. `ScreenBuffer` holds one char per
+cell and writes it verbatim, so an unfiltered tab would advance the terminal to
+the next tab stop and a carriage return would return it to column 0 — shifting
+every column after it, the preview divider included. `buffer::printable` enforces
+the same guarantee at `Cell::new`/`Cell::styled`, covering the paths producers do
+not own (library embedders pushing into `create_items_channel`, preview-command
+output, `InputSpec::Items`). It substitutes rather than drops, because `put_str`
+returns a written-column count that callers advance `col` by.
+
+Note what this does *not* cover: `docker logs` writes the container's stderr to
+its own stderr, which is where the TUI draws, so those lines never reach ff at
+all without `2>&1`. That is not detectable from inside — a quiet container looks
+the same — so it is documented rather than worked around.
+
 ### 2.3 Interactive loop (`run_event_loop`)
 
 Both public entry points — `run_tui_with_config` (plain items) and
@@ -130,6 +159,11 @@ Each tick:
 1. Drain up to `MAX_BATCH_SIZE = 1000` messages from the feed (`try_recv`) and
    feed new items to `FuzzyFinder::add_items`. Commands update per-item
    indicators or the global status line.
+   Then, if follow mode is armed, re-pin the cursor to the last row
+   (`move_cursor_to_last`). That is the whole of auto-scroll: the existing
+   cursor-derived scroll clamp pulls the viewport along and `maybe_update_preview`
+   picks the new record up. It is sound only because a follow session orders
+   chronologically — see §6.
 2. Drain at most one preview result from the preview channel.
 3. Recompute terminal size and effective `tui_height`.
 4. If dirty: clear `ScreenBuffer`, draw prompt/status, visible rows, preview
@@ -396,7 +430,28 @@ What each item costs:
 
 `ff --logs` adds one `logview::detect_level` per ingested line, on the producer's
 path rather than the event loop: ~209 ns per line, 21 ms for 100k, against the
-~45 ms the ingest itself costs.
+~45 ms the ingest itself costs. `input::sanitize_line` sits on the same path, and
+is cheaper than the classifier it runs beside: **~81 ns per line** on frame-safe
+input (the overwhelming majority — one byte scan for C0 characters, then a single
+allocation, as the old `trim().to_string()` did) and **~138 ns** on lines that
+actually need rebuilding. `bench_sanitize_line` measures both corpora.
+
+**Follow mode orders chronologically.** `FuzzyFinder` carries a `chronological`
+flag that selects `by_index` over `rank` through a function pointer (`order()`),
+swapped in at the five sort sites. Rank ordering cannot express "the newest
+line": under a live query `add_items` merges a new batch by score, so an arriving
+match lands anywhere in the list. Chronological ordering makes the last row the
+newest by construction, which is what the loop's `move_cursor_to_last` re-pin
+depends on.
+
+Two things fall out of it. It costs no extra sorting — under both an empty query
+and the live-query merge path, `add_items` already leaves `sorted_len ==
+results.len()`, so the `ensure_sorted_to(len)` that following the tail implies is
+a no-op. And it fixes a pre-existing cursor drift: under rank ordering a new
+match merging in *above* a parked cursor shifts the record being read down a row
+while `cursor_position` stays put, so the user silently ends up on a different
+line. A function pointer rather than a generic parameter keeps this to one extra
+`fn` body instead of monomorphising every sort twice.
 
 Measured on a 100k-item corpus (`cargo test --release --test bench_filter --
 --ignored --nocapture`, x86_64-linux, 2026-12): the lean/TUI path's
@@ -432,8 +487,15 @@ Measured on x86_64-linux, Rust 1.99.0, after v2.0.2:
 
 | Build | Size | Headroom |
 |---|---|---|
-| `cargo build --release` | 959,880 bytes (937 KiB) | 88,696 bytes |
-| `nix build` | 948,312 bytes (926 KiB) | 100,264 bytes |
+| `cargo build --release` | 973,304 bytes (950 KiB) | 75,272 bytes |
+| `nix build` | 959,768 bytes (937 KiB) | 88,808 bytes |
+
+Lenient ingest and follow mode together cost ~11.5 KiB (nix; ~13.4 KiB cargo),
+almost all of it the former: `from_utf8_lossy` on every reader pulls in the UTF-8
+replacement machinery, which no path needed before. Follow mode itself is close
+to free — one comparator, one function-pointer indirection at the five sort
+sites, two parse arms and a status badge — because `order()` returns a `fn`
+pointer rather than being generic over the comparator.
 
 Log mode costs ~59 KiB of that: ~45 KiB for the renderer
 (`src/tui/logview.rs`) and ~14 KiB for routing the CLI through the command
@@ -480,6 +542,7 @@ XML or TOML crate.
 | `get_filtered_items() -> &[String]` forces a `String` clone per match per refilter | Eager mode only; the TUI runs lean (`new_lean` + `filtered_item`), which never clones. The eager contract is kept for embedders. |
 | `PreparedItem` duplicates each item as `clean` + `lower` | Roughly 2× memory per item; see §6. |
 | Inline mode blocks on a cursor-position (DSR) query | A terminal that never answers makes `--height` hang. |
+| A follow session's buffer is unbounded | `ItemStream` has no eviction, so `docker logs -f` on a chatty container grows for as long as it runs: the raw `String` + `PreparedItem` + 24 bytes in `results` + (under `--logs`) an `ItemIndicator` in `Indicators::by_index`, roughly 1 KiB per 200-byte line. Capping it means the original index stops being a `Vec` position, which §3/§4's invariants hang off — `results[].idx`, `positions`, `selected_items`, `Indicators.by_index` and `--line-number` all key on it — so the fix is an index base offset, not a truncation. Bound it at the source (`--tail`, `--since`) meanwhile. |
 
 ---
 

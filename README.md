@@ -50,6 +50,7 @@ ff [OPTIONS] [INPUT]
 | `-p`, `--preview <cmd>` | Preview command (repeatable, `{ext1,ext2}` for filters, `auto` for smart mode, `logs` for the built-in log renderer) |
 | `--preview-auto` | Start with the preview pane visible (`Ctrl+P` toggles it) |
 | `-l`, `--logs` | Log mode: tint rows by severity, format the selected record in the preview |
+| `--follow`, `--no-follow` | Stay on the newest item as input streams in; on by default with `--logs` (TUI only) |
 | `--prompt <text>` | Text drawn left of the query (default: `"> "`) |
 | `-q`, `--query <text>` | Start with this query already typed; Esc clears it (TUI only) |
 | `-b`, `--bottom` | Prompt on the last row with the list above it, fzf-style (TUI only) |
@@ -120,8 +121,26 @@ journalctl -n 2000 -o json | ff --logs
 
 # Works on anything line-oriented
 ff --logs /var/log/syslog
-kubectl logs -f deploy/api | ff --logs
+kubectl logs -f deploy/api 2>&1 | ff --logs
 ```
+
+#### Containers
+
+```bash
+docker logs -f --tail 2000 api 2>&1 | ff --logs
+docker compose logs -f 2>&1 | ff --logs
+```
+
+**The `2>&1` is not optional.** A container's stdout and stderr stay separate all
+the way through, and `docker logs` writes the stderr half to *its own* stderr --
+which is also where ff draws the TUI. Without the redirect those lines never
+enter the list at all, and since most runtimes log to stderr, that is usually the
+half you wanted. ff cannot detect this from the inside: a stdout-only container
+and a missing redirect look identical to it.
+
+A long-running follow keeps every line it has seen, so bound chatty streams at
+the source with `--tail` or `--since` rather than letting the buffer grow for
+hours.
 
 Rows are tinted by severity -- errors red and bold, warnings yellow, debug and
 trace grey -- and the preview understands four shapes:
@@ -141,6 +160,29 @@ epoch values render in UTC.
 `--logs` is shorthand for `-p logs --preview-auto`; `-p logs` on its own gives
 the same preview with the pane starting hidden, and composes with
 extension-scoped rules.
+
+Input is decoded leniently: an invalid byte costs one replacement character
+rather than the rest of the stream, and control characters that would corrupt
+the frame (tabs, carriage returns, the stray bytes around a raw container log)
+are stripped on the way in. ANSI colour is preserved.
+
+#### Following the tail
+
+With `--logs`, ff keeps the cursor on the newest record as records arrive, so a
+live stream reads like `tail -f` with a search box. Press `Up` (or any other
+cursor key) to stop and read a record; the status line then shows how many lines
+have landed since, and `End` jumps back to the tail and resumes following.
+`Ctrl+T` toggles it deliberately, which is what you want while already sitting at
+the tail. Pausing never stops ingest -- lines keep accumulating behind you, which
+is what lets `End` land on the true tail.
+
+Add `--follow` to get the same behaviour for any other streaming source, or
+`--no-follow` to turn it off in log mode.
+
+Following orders results by arrival rather than by match score, so that the last
+row is always the newest line even while a query is narrowing the list. One
+consequence worth knowing: with `--bottom` the list is drawn climbing away from
+the prompt, so the newest row sits at the *top* edge of the pane.
 
 ### Non-interactive filtering
 
@@ -189,6 +231,9 @@ ff accepts input from multiple sources:
 | Ctrl+U | Scroll preview up |
 | Ctrl+D | Scroll preview down |
 | Ctrl+F | Toggle fullscreen |
+| End | Jump to the newest item and re-attach to a live stream |
+| Home | Jump to the oldest item (pauses following) |
+| Ctrl+T | Toggle following the tail of a live stream |
 | Esc | Return focus to the list, if the preview has it; otherwise clear the query, then exit |
 | Ctrl+C, Ctrl+Q | Exit without selection |
 
