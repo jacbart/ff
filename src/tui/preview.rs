@@ -503,6 +503,12 @@ pub fn parse_ansi_output(text: &str) -> Vec<StyledLine> {
                     apply_sgr(&params, &mut fg, &mut bg, &mut bold, &mut underline);
                 }
                 // else: non-SGR CSI sequence — skip silently
+            } else if introducer.is_some_and(|c| ('\x20'..='\x2f').contains(&c)) {
+                // Two-character escape such as `ESC ( B` (select ASCII
+                // charset), which containerised apps emit around their output.
+                // Consuming only the introducer left the final byte to be drawn
+                // as a stray "B".
+                chars.next();
             }
             continue;
         }
@@ -732,27 +738,14 @@ pub fn render_preview_to_buffer(
     }
 }
 
-/// Strip ANSI escape sequences from a string
-pub fn strip_ansi_sequences(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            // Skip escape sequence
-            if chars.next() == Some('[') {
-                // CSI sequence: skip until letter or @~_`
-                for next in chars.by_ref() {
-                    if next.is_ascii_alphabetic() || matches!(next, '@' | '~' | '_' | '`') {
-                        break;
-                    }
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
+/// Strip ANSI escape sequences from a string.
+///
+/// Re-exported from [`crate::fuzzy::scoring`], which owns the canonical copy.
+/// This file used to carry a second implementation; the two drifted, and since
+/// one feeds `PreparedItem::clean` (what match positions index into) and the
+/// other feeds [`parse_ansi_output`] (what gets drawn), the drift silently
+/// highlighted the wrong characters.
+pub use crate::fuzzy::scoring::strip_ansi_sequences;
 
 /// Build a smart preview command based on filesystem metadata.
 ///
@@ -971,6 +964,48 @@ mod tests {
     fn test_strip_ansi_eza_icon() {
         let s = "\x1b[1;34m\u{f016}\x1b[0m file.txt";
         assert_eq!(strip_ansi_sequences(s), "\u{f016} file.txt");
+    }
+
+    #[test]
+    fn test_strip_ansi_handles_osc_and_charset_escapes() {
+        // OSC payload closed by BEL, and by ST (ESC \).
+        assert_eq!(strip_ansi_sequences("\x1b]0;a title\x07kept"), "kept");
+        assert_eq!(strip_ansi_sequences("\x1b]8;;http://x\x1b\\kept"), "kept");
+        // `ESC ( B` selects the ASCII charset; the final byte is not text.
+        assert_eq!(strip_ansi_sequences("\x1b(Bkept"), "kept");
+        // Private CSI parameters.
+        assert_eq!(strip_ansi_sequences("\x1b[?25lkept\x1b[?25h"), "kept");
+        // Carriage returns are dropped, matching `parse_ansi_output`.
+        assert_eq!(strip_ansi_sequences("a\rb"), "ab");
+    }
+
+    /// The invariant that keeps match highlighting aligned: `PreparedItem::clean`
+    /// is built by `strip_ansi_sequences` and indexed by `MatchPositions`, while
+    /// `RowWriter` walks `parse_ansi_output`'s segments. If the two disagree on
+    /// a single character, the wrong characters light up.
+    #[test]
+    fn ansi_strip_agrees_with_parse_ansi_output() {
+        let corpus = [
+            "plain text",
+            "\x1b[31mred\x1b[0m normal",
+            "\x1b[1;34m\u{f016}\x1b[0m file.txt",
+            "\x1b]0;title\x07after osc",
+            "\x1b]8;;http://example.com\x1b\\link text",
+            "\x1b(Bcharset select",
+            "\x1b[?25lhidden cursor\x1b[?25h",
+            "carriage\rreturn",
+            "\x1b[38;5;208mxterm256\x1b[39m tail",
+            "unicode 日本語 🎉 \x1b[32mgreen\x1b[0m",
+        ];
+
+        for raw in corpus {
+            let stripped = strip_ansi_sequences(raw);
+            let drawn: String = parse_ansi_output(raw)
+                .into_iter()
+                .flat_map(|line| line.into_iter().map(|(text, ..)| text))
+                .collect();
+            assert_eq!(stripped, drawn, "diverged on {raw:?}");
+        }
     }
 
     #[test]

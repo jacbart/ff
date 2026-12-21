@@ -77,11 +77,35 @@ impl Default for Cell {
     }
 }
 
+/// Keep control characters out of the frame.
+///
+/// `render_diff` writes `Cell::ch` to the terminal verbatim, so a tab would
+/// advance to the next tab stop and a carriage return would return to column 0,
+/// shifting every column after it -- including the preview divider. Producers
+/// sanitise their own lines (`input::sanitize_line`), but library embedders
+/// pushing into `create_items_channel`, preview-command output and
+/// `InputSpec::Items` all bypass that, so the guarantee is enforced here, at the
+/// one constructor every write path funnels through.
+///
+/// Substituted with a space rather than dropped: `put_str` returns a count of
+/// written columns that callers advance `col` by, so dropping would desync the
+/// layout it is meant to protect. An unstyled space also equals
+/// `Cell::default()`, so `render_diff`'s trailing-cell scan collapses runs of
+/// substituted junk back to nothing.
+#[inline]
+fn printable(ch: char) -> char {
+    if (ch as u32) < 0x20 || ch == '\u{7f}' {
+        ' '
+    } else {
+        ch
+    }
+}
+
 impl Cell {
     /// Create a new cell with just a character
     pub fn new(ch: char) -> Self {
         Self {
-            ch,
+            ch: printable(ch),
             ..Default::default()
         }
     }
@@ -95,7 +119,7 @@ impl Cell {
         underline: bool,
     ) -> Self {
         Self {
-            ch,
+            ch: printable(ch),
             fg,
             bg,
             bold,
@@ -489,6 +513,44 @@ mod tests {
         let cell = Cell::new('x');
         assert_eq!(cell.ch, 'x');
         assert_eq!(cell.fg, None);
+    }
+
+    #[test]
+    fn cells_never_hold_a_control_character() {
+        for ch in ['\t', '\r', '\n', '\x00', '\x01', '\x07', '\u{7f}'] {
+            assert_eq!(Cell::new(ch).ch, ' ', "Cell::new({ch:?})");
+            assert_eq!(
+                Cell::styled(ch, Some(Color::Red), None, true, false).ch,
+                ' ',
+                "Cell::styled({ch:?})"
+            );
+        }
+        // ESC is a control character too: it must never reach a cell either.
+        // ANSI colour is resolved into cell styling before this point.
+        assert_eq!(Cell::new('\x1b').ch, ' ');
+    }
+
+    /// A tab used to reach the terminal verbatim and advance it to the next tab
+    /// stop, shifting every column drawn after it -- the preview divider
+    /// included. Control characters are substituted rather than dropped so that
+    /// the column count callers advance by stays the char count.
+    #[test]
+    fn put_str_keeps_control_characters_out_of_the_frame_without_shifting_columns() {
+        let mut buffer = ScreenBuffer::new(40, 2);
+        let text = "a\tb\rc\x00d";
+        let written = buffer.put_str_plain(0, 0, text);
+
+        assert_eq!(written as usize, text.chars().count());
+        let row: String = (0..written).map(|x| buffer.cells[x as usize].ch).collect();
+        assert_eq!(row, "a b c d");
+        assert!(
+            (0..written).all(|x| (buffer.cells[x as usize].ch as u32) >= 0x20),
+            "a control character survived into the buffer"
+        );
+
+        // The next write still lands exactly where the caller expects.
+        buffer.put_str_plain(written, 0, "|");
+        assert_eq!(buffer.cells[written as usize].ch, '|');
     }
 
     #[test]

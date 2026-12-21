@@ -70,6 +70,13 @@ pub(crate) struct PreparedItem {
 
 impl PreparedItem {
     /// Precompute the search keys for `raw`.
+    ///
+    /// **Parity invariant:** the char indices of `clean` must equal the char
+    /// indices that `tui::preview::parse_ansi_output` yields across its
+    /// segments. `MatchPositions` index into the former while `RowWriter` walks
+    /// the latter, so if the two ANSI parsers disagree by even one character,
+    /// the highlight lands on the wrong characters -- silently. Keep
+    /// [`strip_ansi_sequences`] and `parse_ansi_output` in step.
     pub(crate) fn new(raw: &str) -> Self {
         let clean = strip_ansi_sequences(raw);
         let lower = clean.to_lowercase();
@@ -585,20 +592,51 @@ pub fn score_match_case_insensitive(item: &str, query: &str) -> Option<MatchResu
     score_match_with_original(&item_lower, item, &query_lower)
 }
 
-/// Strip ANSI escape sequences from a string
-fn strip_ansi_sequences(s: &str) -> String {
+/// Strip ANSI escape sequences from a string.
+///
+/// The canonical copy. `src/tui/preview.rs` re-exports this rather than keeping
+/// its own, because the two had drifted apart and the difference was a silent
+/// correctness bug: see the parity note on `PreparedItem::new`.
+///
+/// **This must stay byte-for-byte in step with `tui::preview::parse_ansi_output`**
+/// -- same sequences recognised, same characters dropped. `parse_ansi_output`
+/// is the drawing path and this is the matching path, so any divergence
+/// highlights the wrong characters. `ansi_strip_agrees_with_parse_ansi_output`
+/// in `src/tui/preview.rs` is the test that holds the two together.
+pub fn strip_ansi_sequences(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if chars.next() == Some('[') {
-                for next in chars.by_ref() {
-                    if next.is_ascii_alphabetic() || matches!(next, '@' | '~' | '_' | '`') {
+            let introducer = chars.next();
+            if matches!(introducer, Some(']' | '_' | 'P' | '^')) {
+                // OSC, APC, DCS and PM carry a payload closed by BEL or by
+                // ST (ESC \).
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' {
+                        chars.next(); // the '\' that closes ST
                         break;
                     }
                 }
+            } else if introducer == Some('[') {
+                // CSI: parameter bytes (0x30-0x3f), then intermediates
+                // (0x20-0x2f), then exactly one final byte.
+                while chars.peek().is_some_and(|c| ('\x30'..='\x3f').contains(c)) {
+                    chars.next();
+                }
+                while chars.peek().is_some_and(|c| ('\x20'..='\x2f').contains(c)) {
+                    chars.next();
+                }
+                chars.next();
+            } else if introducer.is_some_and(|c| ('\x20'..='\x2f').contains(&c)) {
+                // Two-character escape such as `ESC ( B` (select ASCII charset),
+                // which containerised apps emit around their output.
+                chars.next();
             }
-        } else {
+        } else if ch != '\r' && ch != '\n' {
             result.push(ch);
         }
     }
